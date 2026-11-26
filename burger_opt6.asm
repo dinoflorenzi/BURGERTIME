@@ -1,0 +1,7099 @@
+*****************************************************************************
+* BURGER TIME  -  PC128 Olivetti Prodest / Thomson MO6 (6809)
+* Milestone 3a: M2 + enemies (egg/sausage level 1), their AI, Peter's death and lives.
+*
+* Port of Burger-Time-C64- (1888games).  Game logic is a 1:1 translation of
+* WALKERS/PETER code (walker*.asm, peter_control.asm, peter_state.asm):
+* same constants, same pixel/char coordinate system (C64 sprite coordinates:
+* X origin 24, Y origin 50, 8 hw-pixel chars).
+*
+* Hardware facts come from PC128_riferimento.md.  Reliability tags:
+*   [V] verified by the user on DCMOTO/hardware   [M] from MAME source
+*   [DA VERIFICARE] to be checked / copied from your own init_hardware
+*
+* lwasm:  lwasm --decb --6809 -o burger.bin burger_m1_standalone.asm   (no INCLUDEBIN, no external files)
+*****************************************************************************
+
+*---------------------------------------------------------------- memory map
+CODE_ORG	EQU	$3200		; program origin [V: from the user]
+STACK_TOP	EQU	$31FF		; stack [V: from the user]
+* Extra RAM banks: window $6000-$9FFF, bank register $A7E5 bits 0-2, boot bank 7 [V: from the user];
+* data banks are used downwards: 6, 5, 4, 3, 2.  The sprite data is NOT in this binary: load
+* burger_bank6/5/4.bin into their banks (see README).
+BANKREG	EQU	$A7E5
+* ---- debug options: change, reassemble
+GODMODE		EQU	1		; 1 = Peter is not hurt by the enemies (to try all the levels)
+SKIP_6TH_FRAME	EQU	0		; 1 = C64 PAL timing (skip 1 frame in 6), 0 = full 50 fps
+START_LEVEL	EQU	0		; 0..11 (more = levels beyond the 12th): level to start from
+BANK_MAIN	EQU	7
+BANK_P0		EQU	6		; packed sprite frames 0..29 (tools/pack_frames.py)
+BANK_P1		EQU	5		; 30..59
+BANK_P2		EQU	4		; 60..84
+WINDOW		EQU	$6000
+NSPR		EQU	10		; sprites: 6 enemies, Peter, 3 peppers
+
+* video RAM: window $0000-$1FFF, bank A/B selected by $A7C0 bit0 (1=A, 0=B) [V]
+* byte = 2 pixels (high nibble = left).  Pair column c = x/2 (0..79):
+* bank = c AND 1 (0=A, 1=B), offset = row*40 + c/2 [V].
+* => a 4-pixel char cell cx is byte cx of bank A (pixels 0-1) and byte cx of bank B (2-3).
+VRAM		EQU	$0000
+VROW		EQU	40		; bytes per row per bank
+SCRH		EQU	200		; screen lines
+SYSA_REG	EQU	$A7C0		; bit0 = bank (1=A) [V]
+GA_MODE		EQU	$A7DC		; $7B = bitmap16 160x200 [V]
+PAL_IDX		EQU	$A7DB		; palette index (write 0 to start) [V]
+PAL_DATA	EQU	$A7DA		; 32 writes: G<<4|R, B [V]
+PIA_VBL		EQU	$A7E7		; bit 7 = vertical blank flag (from the user's WAITVBL)
+PIA_PRA		EQU	$A7CC		; joystick directions, active low [V P1]
+PIA_PRB		EQU	$A7CD		; fire P1 bit6 active low [V P1]
+PIA_CRA		EQU	$A7CE
+PIA_CRB		EQU	$A7CF
+IRQVEC		EQU	$2061		; IRQ task vector (word) [V: from the user]
+* initial value of the $A7C0 shadow (border bits, DAC mute...).  The reference
+* sheet lists bits 1-4 as border and bit 2 as DAC mute: copy the value your
+* init_hardware uses.  [DA VERIFICARE]
+SYSA_INIT	EQU	$00
+
+* The whole picture can be lowered by YOFF lines so that Peter is not cut at the top floor
+* (PosY goes down to 46 -> sprite top = -5 lines).  The map has 200 lines: the last YOFF lines
+* fall outside the screen and are clipped, and the PLATES (cell row 24, their bar is on line 7
+* = map line 199) disappear for any YOFF > 0.  M2 needs the plates, so YOFF=0: Peter is clipped
+* at the top floor exactly like the C64 border clips him.
+YOFF		EQU	0
+FULLROWS	EQU	((SCRH-YOFF)/8)			; completely visible cell rows
+PARTN		EQU	((SCRH-YOFF)-(FULLROWS*8))	; visible lines of the next row (0 = none)
+VBASE		EQU	(VRAM+(YOFF*40))		; video offset of map line 0
+
+* joystick bits (JOY)
+JU		EQU	1
+JD		EQU	2
+JL		EQU	4
+JR		EQU	8
+JF		EQU	16
+
+* walker states
+ST_IDLE		EQU	0
+ST_WALKL	EQU	1
+ST_WALKR	EQU	2
+ST_CLIMBIDLE	EQU	3
+ST_CLIMBUP	EQU	4
+ST_CLIMBDOWN	EQU	5
+ST_THROW	EQU	6
+
+* frame modes
+FM_NORMAL	EQU	0
+FM_PINGUP	EQU	1
+FM_PINGDOWN	EQU	2
+
+* Peter animation (sprite pointer values, file index = value-16)
+BASE_FRAME	EQU	17
+FR_IDLE		EQU	17
+FR_WALKL	EQU	23
+FR_WALKR	EQU	26
+FR_CLIMBUP	EQU	21
+FR_CLIMBDOWN	EQU	18
+FR_CLIMBUP_IDLE	EQU	20
+FR_CLIMBDOWN_IDLE EQU	17
+WALK_SPEED	EQU	112
+CLIMB_SPEED	EQU	59
+
+* walker struct offsets (24 bytes)
+W_POSX		EQU	0
+W_POSXF		EQU	1
+W_POSY		EQU	2
+W_POSYF		EQU	3
+W_CHARX		EQU	4
+W_CHARY		EQU	5
+W_OFFX		EQU	6
+W_OFFY		EQU	7
+W_STATE		EQU	8
+W_FRAME		EQU	9
+W_START		EQU	10
+W_END		EQU	11
+W_FMODE		EQU	12
+W_SPEED		EQU	13
+W_BLKL		EQU	14
+W_BLKR		EQU	15
+W_OVLAD		EQU	16
+W_LADSIDE	EQU	17
+W_ONFLOOR	EQU	18
+W_JERK		EQU	19
+W_LADBELOW	EQU	20
+W_DELAY		EQU	21
+W_OFFNEXT	EQU	22
+W_DEAD		EQU	23
+W_ESTATE	EQU	24		; ENEMY.State
+W_TYPE		EQU	25
+W_PROC		EQU	26		; ProcessAI
+W_PSTG		EQU	27		; pepper stage / pepper frame index
+W_PTMR		EQU	28		; pepper timer
+W_ONB		EQU	29		; ENEMY.OnBurger
+W_DTMR		EQU	30		; ENEMY.DeadTimer
+W_SIZE		EQU	32		; power-of-2 walker struct size (31 used + 1 pad)
+
+* ladder characters (labels.asm)
+LEFT_LADDER_FOOT	EQU	10
+RIGHT_LADDER_FOOT	EQU	11
+LEFT_LADDER		EQU	12
+RIGHT_LADDER		EQU	14
+LEFT_LADDER_FOOT_2	EQU	19
+RIGHT_LADDER_FOOT_2	EQU	20
+
+
+* ---- Direct Page variables ($3000-$30FF; stack is $3100-$31FF)
+DP_BASE		EQU	$3000
+SB_BANK		EQU	DP_BASE+0
+BPN		EQU	DP_BASE+1
+BROWS		EQU	DP_BASE+2
+TABPTR		EQU	DP_BASE+3
+SPRBASE		EQU	DP_BASE+5
+BDST		EQU	DP_BASE+7
+WX0		EQU	DP_BASE+9
+WY0		EQU	DP_BASE+10
+WNC		EQU	DP_BASE+11
+TLO		EQU	DP_BASE+12
+THI		EQU	DP_BASE+13
+FJ_L		EQU	DP_BASE+14
+FJ_E		EQU	DP_BASE+15
+FJ_RN		EQU	DP_BASE+16
+FJ_T		EQU	DP_BASE+17
+FJ_YROW		EQU	DP_BASE+18
+FJ_TOP		EQU	DP_BASE+19
+FJ_BOT		EQU	DP_BASE+20
+FJ_FSP		EQU	DP_BASE+21
+FJ_SYA		EQU	DP_BASE+22
+FJ_SYB		EQU	DP_BASE+23
+CDST		EQU	DP_BASE+24
+FJ_RT		EQU	DP_BASE+26
+FJ_SPRRT		EQU	DP_BASE+28
+FJ_BGRT		EQU	DP_BASE+30
+FJ_PLB		EQU	DP_BASE+32
+FJ_MB		EQU	DP_BASE+34
+FJ_SS		EQU	DP_BASE+36
+FJ_SS2		EQU	DP_BASE+38
+FJ_MBA		EQU	DP_BASE+40
+FJ_MBB		EQU	DP_BASE+42
+FJ_SRA		EQU	DP_BASE+44
+FJ_SRB		EQU	DP_BASE+46
+SNDPTR		EQU	DP_BASE+48
+SNDPRI		EQU	DP_BASE+50
+SPH		EQU	DP_BASE+51
+SINC		EQU	DP_BASE+53
+SAMP		EQU	DP_BASE+55
+SBASE		EQU	DP_BASE+56
+SWAVE		EQU	DP_BASE+57
+SLFSR		EQU	DP_BASE+58
+MUSON		EQU	DP_BASE+60
+MUSPEND		EQU	DP_BASE+61
+MROW		EQU	DP_BASE+62
+MNROWS		EQU	DP_BASE+63
+MRT		EQU	DP_BASE+64
+MBASE		EQU	DP_BASE+65
+MMIX		EQU	DP_BASE+66
+MTEMPO		EQU	DP_BASE+67
+MUSN		EQU	DP_BASE+69
+MV0		EQU	DP_BASE+71
+MV1		EQU	DP_BASE+80
+MV2		EQU	DP_BASE+89
+JOY		EQU	DP_BASE+98
+LASTDIR		EQU	DP_BASE+99
+DIDJOIN		EQU	DP_BASE+100
+CX0		EQU	DP_BASE+101
+CY0		EQU	DP_BASE+102
+NC		EQU	DP_BASE+103
+NR		EQU	DP_BASE+104
+CX		EQU	DP_BASE+105
+CY		EQU	DP_BASE+106
+NLINES		EQU	DP_BASE+107
+TMP		EQU	DP_BASE+108
+TXC		EQU	DP_BASE+109
+TYC		EQU	DP_BASE+110
+ROWS		EQU	DP_BASE+111
+COLS		EQU	DP_BASE+112
+FRAMEDIV		EQU	DP_BASE+113
+HALF		EQU	DP_BASE+114
+SYS_A		EQU	DP_BASE+115
+TICKSEEN		EQU	DP_BASE+116
+LST		EQU	DP_BASE+117
+DLN		EQU	DP_BASE+118
+NLN		EQU	DP_BASE+119
+PYM		EQU	DP_BASE+120
+CSRC		EQU	DP_BASE+122
+CHB		EQU	DP_BASE+124
+TMPW		EQU	DP_BASE+126
+PEPREM		EQU	DP_BASE+128
+PEPTHROWN		EQU	DP_BASE+129
+FIRECD		EQU	DP_BASE+130
+PEPPREV		EQU	DP_BASE+131
+NSREC		EQU	DP_BASE+135
+NSPX		EQU	DP_BASE+143
+SIDX		EQU	DP_BASE+144
+RPTR		EQU	DP_BASE+145
+WNR		EQU	DP_BASE+147
+LCLIP		EQU	DP_BASE+148
+XST		EQU	DP_BASE+149
+JN		EQU	DP_BASE+150
+JLP		EQU	DP_BASE+151
+JKI		EQU	DP_BASE+153
+JKC		EQU	DP_BASE+154
+RECP		EQU	DP_BASE+155
+FORCE		EQU	DP_BASE+157
+ROT		EQU	DP_BASE+167
+JOBN		EQU	DP_BASE+168
+JOBMAX		EQU	DP_BASE+169
+DAK		EQU	DP_BASE+170
+WPTR		EQU	DP_BASE+171
+CPTR		EQU	DP_BASE+173
+FJ_CXR		EQU	DP_BASE+175
+FJPAR		EQU	DP_BASE+176
+FJ_BASE		EQU	DP_BASE+182
+TRF		EQU	DP_BASE+184
+WALKSPD		EQU	DP_BASE+185
+CLIMBSPD		EQU	DP_BASE+186
+SPDTIMER		EQU	DP_BASE+187
+SPDTIME		EQU	DP_BASE+188
+COUNTER		EQU	DP_BASE+189
+SEED		EQU	DP_BASE+190
+LIVES		EQU	DP_BASE+191
+NEXTST		EQU	DP_BASE+192
+EIDX		EQU	DP_BASE+193
+ENN		EQU	DP_BASE+194
+ENN1		EQU	DP_BASE+195
+ENN6		EQU	DP_BASE+196
+ENNT		EQU	DP_BASE+197
+CEY		EQU	DP_BASE+198
+CBUA		EQU	DP_BASE+199
+CBUT		EQU	DP_BASE+200
+SCORE		EQU	DP_BASE+202
+LID		EQU	DP_BASE+206
+BCX		EQU	DP_BASE+207
+BCY		EQU	DP_BASE+208
+CHSTART		EQU	DP_BASE+209
+YCH		EQU	DP_BASE+210
+DEPTHV		EQU	DP_BASE+211
+CHARID		EQU	DP_BASE+212
+CHARV		EQU	DP_BASE+213
+BFLAG		EQU	DP_BASE+214
+TMPC		EQU	DP_BASE+215
+TRODAMT		EQU	DP_BASE+216
+LCHAR		EQU	DP_BASE+217
+UNC		EQU	DP_BASE+218
+FDA		EQU	DP_BASE+219
+FDB		EQU	DP_BASE+220
+TX		EQU	DP_BASE+221
+TY		EQU	DP_BASE+222
+UNDER		EQU	DP_BASE+223
+T4		EQU	DP_BASE+224
+AMT		EQU	DP_BASE+225
+TOTALL		EQU	DP_BASE+226
+WIN		EQU	DP_BASE+227
+LASTX		EQU	DP_BASE+228
+PUTX		EQU	DP_BASE+229
+PUTY		EQU	DP_BASE+230
+NDIG		EQU	DP_BASE+231
+DIRTYN		EQU	DP_BASE+232
+DCNT		EQU	DP_BASE+233
+CELLOFF		EQU	DP_BASE+234
+COFF		EQU	DP_BASE+236
+DIRTYP		EQU	DP_BASE+238
+DPTR		EQU	DP_BASE+240
+PET_COLX	EQU	DP_BASE+242
+PET_COLY	EQU	DP_BASE+243
+FORCE_CUR	EQU	DP_BASE+244
+DP_END		EQU	DP_BASE+245
+	SETDP	$30
+*---------------------------------------------------------------- code
+	ORG	CODE_ORG
+START	JMP	INIT
+
+*---------------------------------------------------------------- LOW-RESIDENT MODULE
+* While a sprite data bank is mapped in the window $6000-$9FFF, everything the blitter touches
+* must live BELOW $6000: this module (code, pass table, compose buffer BUF and its variables).
+* Bank register $A7E5, bits 0-2 = bank, boot bank = 7 [V: from the user].  Writing the plain
+* bank number leaves the other bits of $A7E5 at 0 [DA VERIFICARE].  IRQ is masked while a data
+* bank is mapped (the IRQ hook lives in the window).
+BLITSPR	PSHS	CC
+	ORCC	#$10
+	LDA	SB_BANK
+	STA	BANKREG
+	LDX	TABPTR
+	LDD	,X++
+	ADDD	SPRBASE
+	TFR	D,Y		; Y = data of this pass
+	LDB	,X+
+	STB	BPN		; bytes per row in this pass (3 or 4)
+	LDB	,X		; extra destination byte offset (0/1)
+	CLRA
+	ADDD	BDST
+	TFR	D,X		; X = first destination byte in BUF
+	LDA	#21
+	LDB	BPN
+	MUL
+	LEAU	D,Y		; U = masks (follow the data)
+	LDA	#3
+	STA	BROWS
+	LDA	BPN
+	CMPA	#4
+	LBEQ	BL_4
+BL_3	LDD	,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	,X
+	LDA	2,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	2,X
+	LDD	12,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	12,X
+	LDA	14,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	14,X
+	LDD	24,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	24,X
+	LDA	26,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	26,X
+	LDD	36,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	36,X
+	LDA	38,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	38,X
+	LDD	48,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	48,X
+	LDA	50,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	50,X
+	LDD	60,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	60,X
+	LDA	62,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	62,X
+	LDD	72,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	72,X
+	LDA	74,X
+	ANDA	,U+
+	ORA	,Y+
+	STA	74,X
+	LEAX	84,X		; 7 rows * stride 12
+	DEC	BROWS
+	LBNE	BL_3
+	LDA	#BANK_MAIN
+	STA	BANKREG
+	PULS	CC,PC
+BL_4	LDD	,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	,X
+	LDD	2,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	2,X
+	LDD	12,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	12,X
+	LDD	14,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	14,X
+	LDD	24,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	24,X
+	LDD	26,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	26,X
+	LDD	36,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	36,X
+	LDD	38,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	38,X
+	LDD	48,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	48,X
+	LDD	50,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	50,X
+	LDD	60,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	60,X
+	LDD	62,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	62,X
+	LDD	72,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	72,X
+	LDD	74,X
+	ANDA	,U+
+	ANDB	,U+
+	ORA	,Y+
+	ORB	,Y+
+	STD	74,X
+	LEAX	84,X		; 7 rows * stride 12
+	DEC	BROWS
+	LBNE	BL_4
+BL_X	LDA	#BANK_MAIN
+	STA	BANKREG
+	PULS	CC,PC
+
+* per x phase (RX = x mod 4): bank A entry, bank B entry = data offset in the 546-byte
+* frame block, bytes per row, extra destination offset
+PASSTAB	FDB	0
+	FCB	3,0
+	FDB	126
+	FCB	3,0
+	FDB	252
+	FCB	4,0
+	FDB	420
+	FCB	3,0
+	FDB	126
+	FCB	3,1
+	FDB	0
+	FCB	3,0
+	FDB	420
+	FCB	3,1
+	FDB	252
+	FCB	4,0
+CLR1_S	EQU	*
+BUF	RMB	1056
+CLR1_E	EQU	*
+* ---- fast single-sprite compose (everything it touches is below $6000)
+	ALIGN	256
+CHARS4P					; data/chars4p.bin (4096 bytes)
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$08,$00,$00,$00,$00
+	FCB	$00,$02,$22,$20,$22,$22,$22,$22,$22,$20,$0C,$CC,$0C,$00,$CC,$00
+	FCB	$00,$00,$00,$0C,$CC,$00,$00,$00,$0C,$77,$01,$01,$11,$11,$01,$11
+	FCB	$01,$11,$11,$11,$00,$00,$00,$CC,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$55,$55,$55,$00
+	FCB	$00,$22,$22,$20,$02,$20,$20,$20,$20,$20,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$11,$00,$77,$10,$01,$10,$00,$01,$10
+	FCB	$11,$10,$10,$10,$00,$00,$00,$00,$00,$00,$01,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$55,$55,$50,$11
+	FCB	$00,$22,$22,$20,$02,$20,$20,$20,$20,$20,$0C,$CC,$0C,$00,$CC,$00
+	FCB	$00,$00,$00,$0C,$CC,$00,$00,$11,$00,$07,$10,$01,$00,$01,$11,$11
+	FCB	$10,$00,$11,$10,$00,$00,$00,$00,$00,$00,$01,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$05,$55,$55,$55,$11
+	FCB	$00,$20,$22,$22,$02,$20,$20,$20,$22,$20,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$11,$00,$00,$10,$01,$01,$01,$10,$00
+	FCB	$11,$01,$11,$11,$00,$00,$00,$00,$10,$00,$01,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$55,$55,$55,$10
+	FCB	$00,$20,$22,$20,$02,$20,$22,$22,$00,$20,$0C,$CC,$0C,$00,$CC,$00
+	FCB	$00,$00,$00,$0C,$CC,$22,$00,$11,$00,$00,$10,$01,$11,$00,$11,$00
+	FCB	$10,$01,$11,$00,$00,$00,$00,$00,$10,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$50,$50,$50,$11
+	FCB	$00,$22,$22,$20,$02,$20,$20,$22,$20,$20,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$11,$00,$00,$11,$01,$10,$10,$00,$10
+	FCB	$10,$01,$10,$00,$00,$00,$00,$00,$10,$00,$01,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$08,$50,$50,$55,$11
+	FCB	$00,$02,$22,$20,$22,$22,$20,$20,$22,$22,$33,$33,$0C,$00,$CC,$33
+	FCB	$66,$00,$00,$66,$66,$00,$00,$00,$00,$00,$01,$11,$11,$11,$00,$11
+	FCB	$11,$01,$11,$11,$00,$00,$00,$00,$01,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$11
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$33,$33,$00,$00,$00,$33
+	FCB	$66,$00,$00,$66,$66,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$11,$00,$00,$00,$01,$11,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$80,$00,$00,$00,$00
+	FCB	$00,$20,$22,$22,$22,$20,$20,$20,$20,$22,$CC,$C0,$CC,$00,$C0,$00
+	FCB	$00,$00,$00,$CC,$C0,$00,$00,$00,$CC,$70,$10,$10,$10,$11,$10,$10
+	FCB	$10,$11,$10,$10,$00,$00,$00,$C0,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$55,$55,$55,$00
+	FCB	$00,$22,$00,$22,$20,$22,$22,$22,$20,$22,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$10,$00,$70,$10,$10,$11,$10,$10,$00
+	FCB	$00,$11,$10,$11,$00,$00,$00,$00,$00,$00,$10,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$50,$55,$55,$11
+	FCB	$00,$00,$00,$22,$20,$22,$22,$22,$00,$22,$CC,$C0,$CC,$00,$C0,$00
+	FCB	$00,$00,$00,$CC,$C0,$00,$00,$10,$00,$70,$11,$10,$11,$10,$10,$10
+	FCB	$00,$10,$10,$11,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$50,$55,$55,$55,$11
+	FCB	$00,$00,$20,$22,$20,$22,$22,$22,$20,$22,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$10,$00,$00,$11,$10,$10,$10,$10,$11
+	FCB	$10,$10,$10,$11,$00,$00,$00,$00,$00,$01,$10,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$55,$55,$50,$10
+	FCB	$00,$00,$00,$22,$20,$22,$20,$20,$22,$22,$CC,$C0,$CC,$00,$C0,$00
+	FCB	$00,$00,$00,$CC,$C0,$20,$00,$10,$00,$00,$11,$10,$00,$11,$11,$11
+	FCB	$11,$00,$11,$11,$00,$00,$00,$00,$00,$01,$10,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$88,$50,$50,$55,$10
+	FCB	$00,$22,$00,$22,$20,$22,$00,$20,$22,$22,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$10,$00,$00,$10,$10,$00,$11,$10,$11
+	FCB	$11,$00,$11,$10,$00,$00,$00,$00,$00,$01,$10,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$80,$55,$50,$55,$10
+	FCB	$00,$20,$22,$22,$22,$20,$00,$22,$20,$20,$33,$33,$CC,$00,$C0,$33
+	FCB	$66,$00,$00,$66,$66,$00,$00,$00,$00,$00,$10,$11,$11,$10,$10,$10
+	FCB	$10,$00,$10,$10,$00,$00,$00,$00,$00,$10,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$10
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$33,$33,$00,$00,$00,$33
+	FCB	$66,$00,$00,$66,$66,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$11,$00,$00,$00,$11,$10,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+CLR2_S	EQU	*
+SMAP	RMB	1080		; screen map (what is drawn): LMAP + burgers + score digits
+CLR2_E	EQU	*
+
+* GETBANK: copy U bytes from data bank A, window address X, into Y (bank 7 / low RAM), through BUF in chunks of
+* 256.  Runs in low RAM (the window is hidden while a data bank is mapped) with IRQ/FIRQ masked.
+GETBANK		PSHS	CC
+		ORCC	#$50
+		STA	GBBANK
+		STU	GBREM
+GB_L		LDD	GBREM
+		BEQ	GB_X
+		TSTA
+		BNE	GB_FULL
+		STB	GBN
+		BRA	GB_G
+GB_FULL		CLR	GBN		; 0 = 256 bytes
+GB_G		LDA	GBBANK
+		STA	BANKREG
+		LDU	#BUF
+		LDB	GBN
+GB_C1		LDA	,X+
+		STA	,U+
+		DECB
+		BNE	GB_C1
+		LDA	#BANK_MAIN
+		STA	BANKREG
+		LDU	#BUF
+		LDB	GBN
+GB_C2		LDA	,U+
+		STA	,Y+
+		DECB
+		BNE	GB_C2
+		LDD	GBREM
+		TST	GBN
+		BNE	GB_S
+		SUBA	#1
+		BRA	GB_W
+GB_S		SUBB	GBN
+		SBCA	#0
+GB_W		STD	GBREM
+		BRA	GB_L
+GB_X		PULS	CC,PC
+GBBANK		FCB	0
+GBN		FCB	0
+GBREM		FDB	0
+
+* one half, IRQ/FIRQ masked, S = sprite mask pointer (no JSR / stack use inside).  The lines are cut into
+* segments (same cell row, same kind); every segment runs a loop specialised for (bpn, n1, n3) or for WNC.
+* both halves: data bank mapped, IRQ/FIRQ masked (the hook lives in the window), bank of VRAM selected
+* through $A7C0 directly (shadow values prepared by FASTJOB).  Everything this code touches is below $6000.
+FJ_JOB	PSHS	CC
+	ORCC	#$50
+	STS	FJ_SS2
+	TST	FJ_FSP
+	BEQ	FJJ_1
+	LDA	SB_BANK
+	STA	BANKREG
+FJJ_1	LDA	FJ_SYA
+	STA	SYSA_REG
+	LDD	#CHARS4P+128
+	STD	FJ_PLB
+	LDD	FJ_MBA
+	STD	FJ_MB
+	LDD	FJ_SRA
+	STD	FJ_SPRRT
+	JSR	FJ_RUN
+	LDA	FJ_SYB
+	STA	SYSA_REG
+	LDD	#CHARS4P+2048+128
+	STD	FJ_PLB
+	LDD	FJ_MBB
+	STD	FJ_MB
+	LDD	FJ_SRB
+	STD	FJ_SPRRT
+	JSR	FJ_RUN
+	LDA	#BANK_MAIN
+	STA	BANKREG
+	LDS	FJ_SS2
+	PULS	CC,PC
+
+FJ_RUN	PSHS	CC
+	ORCC	#$50
+	STS	FJ_SS
+	LDS	FJ_MB
+	LDU	CDST
+	LDA	TLO
+	STA	FJ_L
+	LDA	#255
+	STA	FJ_YROW
+	BRA	FJ_SEG
+FJ_SEGN	LDA	FJ_E
+	STA	FJ_L
+FJ_SEG	LDA	FJ_L
+	CMPA	THI
+	BHS	FJ_END
+	TFR	A,B
+	LSRB
+	LSRB
+	LSRB
+	CMPB	FJ_YROW
+	BEQ	FJ_YOK
+	STB	FJ_YROW
+	ADDB	WY0
+	ASLB
+	LDX	#ROWSMAP
+	LDD	B,X
+	ADDB	WX0
+	ADCA	#0
+	TFR	D,Y
+FJ_YOK	LDA	FJ_L
+	ORA	#7
+	INCA
+	STA	FJ_E		; end of the cell row
+	LDA	FJ_L
+	CMPA	FJ_TOP
+	BLO	FJ_T1
+	CMPA	FJ_BOT
+	BHS	FJ_T3
+	LDB	FJ_BOT
+	LDX	FJ_SPRRT
+	BRA	FJ_T4
+FJ_T1	LDB	FJ_TOP
+	BRA	FJ_T5
+FJ_T3	LDB	THI
+FJ_T5	LDX	FJ_BGRT
+FJ_T4	STX	FJ_RT
+	CMPB	FJ_E
+	BHS	FJ_F1
+	STB	FJ_E
+FJ_F1	LDB	THI
+	CMPB	FJ_E
+	BHS	FJ_F2
+	STB	FJ_E
+FJ_F2	LDA	FJ_E
+	SUBA	FJ_L
+	STA	FJ_RN
+	LDA	FJ_L
+	ANDA	#7
+	STA	FJ_T
+	LDD	FJ_PLB
+	ADDA	FJ_T
+	TFR	D,X
+	JMP	[FJ_RT]
+FJ_END	LDS	FJ_SS
+	PULS	CC,PC
+
+SP300
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP300
+	JMP	FJ_SEGN
+SP301
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP301
+	JMP	FJ_SEGN
+SP302
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP302
+	JMP	FJ_SEGN
+SP303
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP303
+	JMP	FJ_SEGN
+SP310
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP310
+	JMP	FJ_SEGN
+SP311
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP311
+	JMP	FJ_SEGN
+SP312
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP312
+	JMP	FJ_SEGN
+SP320
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP320
+	JMP	FJ_SEGN
+SP321
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP321
+	JMP	FJ_SEGN
+SP330
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-64,S
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP330
+	JMP	FJ_SEGN
+SP400
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP400
+	JMP	FJ_SEGN
+SP401
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP401
+	JMP	FJ_SEGN
+SP402
+	LDB	,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP402
+	JMP	FJ_SEGN
+SP410
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP410
+	JMP	FJ_SEGN
+SP411
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP411
+	JMP	FJ_SEGN
+SP420
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	ANDA	,S+
+	ORA	-85,S
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	SP420
+	JMP	FJ_SEGN
+BGL1
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL1
+	JMP	FJ_SEGN
+BGL2
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL2
+	JMP	FJ_SEGN
+BGL3
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	STA	2,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL3
+	JMP	FJ_SEGN
+BGL4
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL4
+	JMP	FJ_SEGN
+BGL5
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL5
+	JMP	FJ_SEGN
+BGL6
+	LDB	,Y
+	LDA	B,X
+	STA	,U
+	LDB	1,Y
+	LDA	B,X
+	STA	1,U
+	LDB	2,Y
+	LDA	B,X
+	STA	2,U
+	LDB	3,Y
+	LDA	B,X
+	STA	3,U
+	LDB	4,Y
+	LDA	B,X
+	STA	4,U
+	LDB	5,Y
+	LDA	B,X
+	STA	5,U
+	LEAU	40,U
+	LEAX	256,X
+	DEC	FJ_RN
+	BNE	BGL6
+	JMP	FJ_SEGN
+SPRTAB	FDB	SP300
+	FDB	SP301
+	FDB	SP302
+	FDB	SP303
+	FDB	SP310
+	FDB	SP311
+	FDB	SP312
+	FDB	0
+	FDB	SP320
+	FDB	SP321
+	FDB	0
+	FDB	0
+	FDB	SP330
+	FDB	0
+	FDB	0
+	FDB	0
+	FDB	SP400
+	FDB	SP401
+	FDB	SP402
+	FDB	0
+	FDB	SP410
+	FDB	SP411
+	FDB	0
+	FDB	0
+	FDB	SP420
+	FDB	0
+	FDB	0
+	FDB	0
+	FDB	0
+	FDB	0
+	FDB	0
+	FDB	0
+BGTAB	FDB	0
+	FDB	BGL1
+	FDB	BGL2
+	FDB	BGL3
+	FDB	BGL4
+	FDB	BGL5
+	FDB	BGL6
+
+ROWSMAP	FDB	SMAP+0,SMAP+40,SMAP+80,SMAP+120,SMAP+160,SMAP+200,SMAP+240,SMAP+280
+	FDB	SMAP+320,SMAP+360,SMAP+400,SMAP+440,SMAP+480,SMAP+520,SMAP+560,SMAP+600
+	FDB	SMAP+640,SMAP+680,SMAP+720,SMAP+760,SMAP+800,SMAP+840,SMAP+880,SMAP+920
+	FDB	SMAP+960,SMAP+1000
+
+LOW_END
+
+CLRVARS	PSHS	X
+	LDX	#DP_BASE
+CV0	CLR	,X+
+	CMPX	#DP_END
+	BNE	CV0
+	LDX	#CLR1_S
+CV1	CLR	,X+
+	CMPX	#CLR1_E
+	BNE	CV1
+	LDX	#CLR2_S
+CV2	CLR	,X+
+	CMPX	#CLR2_E
+	BNE	CV2
+	LDX	#CLR3_S
+CV3	CLR	,X+
+	CMPX	#CLR3_E
+	BNE	CV3
+	PULS	X,PC
+INIT	ORCC	#$50		; no IRQ/FIRQ while the hardware is reconfigured
+	LDS	#STACK_TOP
+	LDA	#$30
+	TFR	A,DP
+	LDA	#BANK_MAIN
+	STA	BANKREG
+	JSR	CLRVARS
+	JSR	VIDEOINIT
+	JSR	JOYINIT
+	JSR	SNDINIT
+	JSR	BESTINIT
+	JSR	INSTALLIRQ
+RESTART	ORCC	#$50
+	LDS	#STACK_TOP
+	LDA	#$30
+	TFR	A,DP
+	LDA	#BANK_MAIN
+	STA	BANKREG
+	JSR	NEWGAME
+	JSR	NEWLEVELS
+	JSR	SCORERESET
+	JSR	LEVELSETUP	; map, burgers, enemies, Peter, HUD of level 1
+	JSR	SETUPPEPPER
+	JSR	DRAWMAP
+	CLR	FRAMEDIV
+	JSR	CLRSREC
+	LDB	#START_LEVEL
+	BEQ	IN_SL
+IN_SLL	PSHS	B
+	JSR	NEXTLEVEL
+	PULS	B
+	DECB
+	BNE	IN_SLL
+IN_SL	JSR	CLRDIRTY
+	LDA	#JOBLIMIT
+	STA	JOBMAX
+	CLR	ROT
+	CLR	TICK
+	CLR	TICKSEEN
+	JSR	DRAWALL
+	LDA	#1
+	STA	MUSPEND
+	ANDCC	#$AF		; IRQ on again
+MAINLOOP	JSR	WAITVBL
+	JSR	SNDTICK
+	JSR	READJOY
+	IFNE	SKIP_6TH_FRAME
+	LDA	FRAMEDIV	; PAL timing of the C64 loop: 1 frame in 6 skipped
+	INCA
+	CMPA	#6
+	BNE	ML_GO
+	CLRA
+	STA	FRAMEDIV
+	BRA	MAINLOOP
+ML_GO	STA	FRAMEDIV
+	ENDC
+	JSR	FRAMEUPDATE
+	JSR	MARKFORCE
+	JSR	DRAWALL
+	JSR	FLUSHDIRTY
+	TST	MUSPEND
+	BEQ	MAINLOOP
+	CLR	MUSPEND
+	LDA	#MS_START
+	JSR	MUSBLOCK
+	BRA	MAINLOOP
+
+* one game tick: PETER.FrameUpdate, BURGER.FrameUpdate, WALKERS.FrameUpdate, ENEMY.FrameUpdate
+FRAMEUPDATE	INC	COUNTER
+	LDU	#PETER
+	LDA	W_DEAD,U
+	BMI	FU_ALIVE
+	JSR	HANDLEDEAD	; PETER.HandleDead
+	BRA	FU_BURGER
+FU_ALIVE	LDA	WIN
+	BEQ	FU_PLAY
+	JMP	HANDLEWIN	; level complete: Peter's victory dance, then the next level
+FU_PLAY	LDA	W_POSX,U
+	LDB	W_POSY,U
+	CMPA	PET_COLX
+	BNE	FUP_UPD
+	CMPB	PET_COLY
+	BEQ	FUP_SKP
+FUP_UPD	STA	PET_COLX
+	STB	PET_COLY
+	JSR	CALCOFFS
+	JSR	CHECKCOLL
+FUP_SKP	JSR	CONTROL
+	LDU	#PETER
+	JSR	CHECKFIRE
+	JSR	CHECKTREAD	; PETER.CheckTread
+	JSR	UPDATEPEPPER
+FU_BURGER	JSR	BU_FRAME	; BURGER.FrameUpdate
+	LDU	#PETER
+	LDA	W_DEAD,U
+	BPL	FU_ENEMY	; Peter dead: walkers and enemies are frozen
+	LDA	ENN
+	BEQ	FU_WP
+	LDB	#W_SIZE
+	MUL
+	ADDD	#ENEMIES
+	STD	TMPW
+	LDU	#ENEMIES
+FU_WL	LDA	W_STATE,U
+	BLE	FU_WN
+	JSR	CALCOFFS_E
+	JSR	MOVE
+FU_WN	LEAU	W_SIZE,U
+	CMPU	TMPW
+	BLO	FU_WL
+FU_WP	LDU	#PETER
+	LDA	W_STATE,U
+	BLE	FU_ENEMY
+	JSR	CALCOFFS
+	JSR	MOVE
+FU_ENEMY	JSR	ENEMYUPDATE
+	RTS
+
+*---------------------------------------------------------------- enemies (M3a)
+JOBLIMIT	EQU 4		; max sprite redraw jobs per tick (tunable)
+S_WAIT		EQU	0
+S_AI		EQU	1
+S_LOST		EQU	5
+S_NONE		EQU	255
+ENEMIES_N	EQU	6
+LADDER_CHANCE	EQU	72
+NUMBER_FLAILS	EQU	12
+
+CLRDIRTY	LDX	#DIRTY
+	STX	DIRTYP
+	CLR	DIRTYN
+	RTS
+
+NEWGAME	LDA	#70
+	STA	WALKSPD
+	LDA	#35
+	STA	CLIMBSPD
+	LDA	#250
+	STA	SPDTIME
+	CLR	SPDTIMER
+	LDA	#2
+	STA	LIVES
+	LDA	#$62
+	STA	SEED
+	CLR	COUNTER
+	RTS
+
+* ResetAll: every walker (6 enemies + Peter) back to zero, DeadStatus = 255
+RESETALL	LDX	#ENEMIES
+	LDD	#0
+RA_L	STD	,X++
+	CMPX	#ENEMIES+7*W_SIZE
+	BNE	RA_L
+	LDU	#ENEMIES
+	LDB	#7
+	LDA	#255
+RA_D	STA	W_DEAD,U
+	LEAU	W_SIZE,U
+	DECB
+	BNE	RA_D
+	RTS
+
+* ENEMY.SetupLevel (level 1 data)
+SETUPLEVEL	JSR	RESETALL
+	CLR	RESPAWNING
+	LDA	#255
+	STA	RESPAWNID
+	LDU	#ENEMIES
+	LDB	#ENEMIES_N
+SL_B	LDA	#S_NONE
+	STA	W_ESTATE,U
+	LEAU	W_SIZE,U
+	DECB
+	BNE	SL_B
+	LDU	#ENEMIES
+	CLR	EIDX
+SL_L	LDB	EIDX
+	ADDB	LVBASE
+	LDX	#SP_TYPE
+	LDA	B,X
+	STA	W_TYPE,U
+	LDX	#SP_DELAY
+	LDA	B,X
+	STA	W_DELAY,U
+	CLR	W_ESTATE,U	; ENEMY_WAIT_SPAWN
+	LDA	#1
+	STA	W_ONFLOOR,U
+	CLR	W_PROC,U
+	LDA	#128
+	STA	W_POSXF,U
+	STA	W_POSYF,U
+	LDX	#SP_ROW
+	LDA	B,X
+	ASLA
+	ASLA
+	ASLA
+	ADDA	#47		; SpawnY = 47 + row*8
+	STA	W_POSY,U
+	LDX	#SP_SIDE
+	LDA	B,X
+	BNE	SL_R
+	LDA	#1		; LEFT_SPAWN_X, walks right
+	STA	W_POSX,U
+	JSR	ESETWALKR
+	BRA	SL_N
+SL_R	LDA	#255		; RIGHT_SPAWN_X, walks left
+	STA	W_POSX,U
+	JSR	ESETWALKL
+SL_N	LEAU	W_SIZE,U
+	INC	EIDX
+	LDA	EIDX
+	CMPA	ENN
+	BLO	SL_L
+	RTS
+
+WALKL_T		FCB	40,74,60
+WALKR_T		FCB	42,76,62
+CLIMBU_T	FCB	44,78,64
+CLIMBD_T	FCB	38,72,58
+DEADFR		FCB	31,33,34,35,36,37
+DEADTM		FCB	4,24,5,6,4,4
+
+* RANDOM.Get (seed LFSR of random.asm + tick counter instead of the SID/CIA noise)
+RND	LDA	SEED
+	BEQ	RN_E
+	ASLA
+	BEQ	RN_N
+	BCC	RN_N
+RN_E	EORA	#$1D
+RN_N	STA	SEED
+	ADDA	COUNTER
+	RTS
+
+UPDATESPEED	LDA	COUNTER
+	ANDA	#7
+	BNE	US_X
+	LDA	SPDTIMER
+	BEQ	US_READY
+	DEC	SPDTIMER
+	RTS
+US_READY	INC	WALKSPD
+	INC	CLIMBSPD
+	LDA	SPDTIME
+	STA	SPDTIMER
+US_X	RTS
+
+* walker.asm CalculateOffsets for enemies: only after a step (OffsetNextFrame)
+CALCOFFS_E	LDA	W_OFFNEXT,U
+	BEQ	CE_X
+	CLR	W_OFFNEXT,U
+	LDA	#1
+	STA	W_PROC,U
+	JMP	CALCOFFS
+CE_X	RTS
+
+* walker_collisions.asm CheckLost (enemies): walking, not on a floor and not over a ladder
+CHECKLOST	LDA	W_STATE,U
+	BEQ	CLO_X
+	CMPA	#ST_CLIMBIDLE
+	BHS	CLO_X
+	LDA	W_ONFLOOR,U
+	ADDA	W_OVLAD,U
+	BNE	CLO_X
+	LDA	W_POSX,U
+	CMPA	#128
+	BLO	CLO_L
+	LDA	W_STATE,U
+	CMPA	#ST_WALKL
+	BEQ	CLO_X
+	BRA	CLO_SET
+CLO_L	LDA	W_STATE,U
+	CMPA	#ST_WALKR
+	BEQ	CLO_X
+CLO_SET	LDA	#S_LOST
+	STA	W_ESTATE,U
+CLO_X	RTS
+
+* ENEMY.FrameUpdate
+ENEMYUPDATE	LDA	PETER+W_DEAD
+	BPL	EU_X
+	JSR	UPDATESPEED
+	LDA	ENN
+	BEQ	EU_X
+	LDB	#W_SIZE
+	MUL
+	ADDD	#ENEMIES
+	STD	TMPW
+	LDU	#ENEMIES
+EU_L	LDA	W_ESTATE,U
+	BMI	EU_N		; S_NONE (255)
+	CMPA	#S_PEPPER
+	BLO	EU_ACT		; S_WAIT (0) or S_AI (1)
+	SUBA	#S_PEPPER
+	ASLA
+	LDX	#EU_TAB
+	JSR	[A,X]
+	BRA	EU_N
+EU_ACT	LDA	W_DEAD,U
+	BMI	EU_ND
+	JSR	HANDLEEDEAD
+	BRA	EU_N
+EU_ND	LDA	W_DELAY,U	; CheckSpawned
+	BNE	EU_CC
+	LDA	W_ESTATE,U
+	BNE	EU_CC
+	LDA	#S_AI
+	STA	W_ESTATE,U
+EU_CC	JSR	CHECKCOLLISION
+	LDA	W_PROC,U
+	BEQ	EU_N
+	JSR	AI
+EU_N	LEAU	W_SIZE,U
+	CMPU	TMPW
+	BLO	EU_L
+EU_X	RTS
+EU_TAB	FDB	HANDLEPEPPERED	; S_PEPPER = 2
+	FDB	HANDLERIDE	; S_RIDE   = 3
+	FDB	HANDLESTUN	; S_STUN   = 4
+	FDB	HANDLELOST	; S_LOST   = 5
+
+* ENEMY.CheckCollision: sprite boxes 14 x 16 around the sprite origins
+CHECKCOLLISION	LDA	#GODMODE
+	BNE	CC_X
+	LDA	PETER+W_DEAD
+	BPL	CC_X
+	LDA	W_ESTATE,U
+	CMPA	#S_AI
+	BNE	CC_X
+	LDA	PETER+W_POSX
+	SUBA	W_POSX,U
+	ADDA	#7
+	CMPA	#14
+	BHS	CC_X
+	LDA	PETER+W_POSY
+	SUBA	W_POSY,U
+	ADDA	#8
+	CMPA	#16
+	BHS	CC_X
+	CLR	W_PROC,U
+	LDA	#0		; PETER.MakeDead
+	STA	PETER+W_DEAD
+	CLR	FLAIL
+	LDA	DEADTM
+	STA	DEADTMR
+CC_X	RTS
+
+* PETER.HandleDead
+HANDLEDEAD	LDU	#PETER
+	INC	W_DELAY,U
+	LDA	DEADTMR
+	BEQ	HD_READY
+	DEC	DEADTMR
+	RTS
+HD_READY	LDB	W_DEAD,U
+	INCB
+	STB	W_DEAD,U
+	CMPB	#2
+	BNE	HD_NM
+	LDA	#MS_DEAD
+	JSR	MUSPLAY
+HD_NM	CMPB	#6
+	BLO	HD_FRAME
+	LDA	FLAIL
+	CMPA	#6
+	BNE	HD_N6
+	LDA	#10
+	STA	DEADTMR
+	LDA	#4
+	STA	W_DEAD,U
+	LDA	DEADFR+4
+	STA	W_FRAME,U
+	INC	FLAIL
+	RTS
+HD_N6	CMPA	#NUMBER_FLAILS
+	LBHS	DECREASELIVES
+	LDB	#4
+	STB	W_DEAD,U
+	INC	FLAIL
+HD_FRAME	LDX	#DEADFR
+	LDA	B,X
+	STA	W_FRAME,U
+	LDX	#DEADTM
+	LDA	B,X
+	STA	DEADTMR
+	RTS
+
+* PETER.DecreaseLives (game over: GAMEOVER screen, then a new game with the best score kept)
+DECREASELIVES	JSR	RESETTREAD
+	DEC	LIVES
+	BPL	DL_RE
+	CLR	LIVES
+	JSR	GAMEOVER
+	JMP	RESTART
+DL_RE	JSR	SETUPLEVEL
+	JSR	SPAWN
+	JMP	DRAWLIVES
+
+* BURGER.ResetTread: chunk depths/trodden cleared, every layer redrawn
+RESETTREAD	LDX	#CDEPTH
+	LDD	#0
+RT_L	STD	,X++
+	CMPX	#CDEPTH+4*MAXL
+	BLO	RT_L
+	LDX	#CTROD
+RT_M	STD	,X++
+	CMPX	#CTROD+4*MAXL
+	BLO	RT_M
+	CLR	LID
+RT_D	LDX	#LSTATE
+	LDB	LID
+	LDA	B,X
+	CMPA	#255
+	BEQ	RT_N
+	JSR	DRAWBURGER
+RT_N	INC	LID
+	LDA	LID
+	CMPA	LAYDATA
+	BLO	RT_D
+	RTS
+
+
+* ---- enemy_state.asm ----------------------------------------------------------------
+ESETWALKL	CLR	W_JERK,U
+	LDA	W_ONFLOOR,U
+	BEQ	ESW_X
+	LDA	W_STATE,U
+	CMPA	#ST_WALKL
+	BEQ	ESW_X
+	LDA	#ST_WALKL
+	LDX	#WALKL_T
+	BRA	ESW_COM
+ESETWALKR	CLR	W_JERK,U
+	LDA	W_ONFLOOR,U
+	BEQ	ESW_X
+	LDA	W_STATE,U
+	CMPA	#ST_WALKR
+	BEQ	ESW_X
+	LDA	#ST_WALKR
+	LDX	#WALKR_T
+ESW_COM	STA	W_STATE,U
+	JSR	RESETFRAC
+	LDB	W_TYPE,U
+	LDA	B,X
+	STA	W_START,U
+	STA	W_FRAME,U
+	INCA
+	STA	W_END,U
+	CLR	W_FMODE,U
+	LDA	WALKSPD
+	STA	W_SPEED,U
+	JSR	ATTACHFLOOR
+ESW_X	RTS
+
+ESETCLIMBD	LDA	W_STATE,U
+	CMPA	#ST_CLIMBDOWN
+	BEQ	ESC_X
+	LDA	#ST_CLIMBDOWN
+	LDX	#CLIMBD_T
+	BRA	ESC_COM
+ESETCLIMBU	LDA	W_STATE,U
+	CMPA	#ST_CLIMBUP
+	BEQ	ESC_X
+	LDA	#ST_CLIMBUP
+	LDX	#CLIMBU_T
+ESC_COM	STA	W_STATE,U
+	CLR	W_JERK,U
+	JSR	RESETFRAC
+	LDB	W_TYPE,U
+	LDA	B,X
+	STA	W_START,U
+	STA	W_FRAME,U
+	INCA
+	STA	W_END,U
+	CLR	W_FMODE,U
+	LDA	CLIMBSPD
+	STA	W_SPEED,U
+	JSR	ATTACHLADDER
+ESC_X	RTS
+
+* ApplyNextState
+APPLYNEXT	LDA	NEXTST
+	CMPA	W_STATE,U
+	BEQ	AN_X
+	CMPA	#ST_WALKL
+	LBEQ	ESETWALKL
+	CMPA	#ST_WALKR
+	LBEQ	ESETWALKR
+	CMPA	#ST_CLIMBUP
+	LBEQ	ESETCLIMBU
+	CMPA	#ST_CLIMBDOWN
+	LBEQ	ESETCLIMBD
+AN_X	RTS
+
+* ---- enemy_ai.asm ---------------------------------------------------------------------
+AI	CLR	W_PROC,U
+	LDA	W_STATE,U
+	STA	NEXTST
+	CMPA	#ST_CLIMBIDLE
+	BHS	AI_LADDER
+* WalkingAI
+	LDA	W_OFFX,U
+	CMPA	#6
+	LBNE	APPLYNEXT
+	LDA	W_STATE,U
+	CMPA	#ST_WALKL
+	BEQ	AI_WL
+	LDA	W_BLKR,U
+	BEQ	AI_CL
+	LDA	#ST_WALKL
+	STA	NEXTST
+	BRA	AI_CL
+AI_WL	LDA	W_BLKL,U
+	BEQ	AI_CL
+	LDA	#ST_WALKR
+	STA	NEXTST
+AI_CL	JSR	CHKUP
+	JSR	CHKDOWN
+	LBRA	APPLYNEXT
+* LadderAI
+AI_LADDER	LDA	W_ONFLOOR,U
+	LBEQ	APPLYNEXT
+	LDA	W_OFFY,U
+	CMPA	#1
+	LBLO	APPLYNEXT
+	CMPA	#4
+	LBHS	APPLYNEXT
+	LDA	W_STATE,U
+	CMPA	#ST_CLIMBUP
+	BEQ	AI_UP
+	LDA	W_LADBELOW,U	; climbing down
+	BNE	AI_DIR
+	LDA	#ST_CLIMBUP
+	STA	NEXTST
+	BRA	AI_DIR
+AI_UP	LDA	W_OVLAD,U
+	BNE	AI_DIR
+	LDA	#ST_CLIMBDOWN
+	STA	NEXTST
+AI_DIR	LDA	W_CHARX,U	; ChooseWalkDirection
+	CMPA	PETER+W_CHARX
+	BLO	AI_GR
+	LDA	W_BLKL,U
+	LBNE	APPLYNEXT
+	LDA	#ST_WALKL
+	STA	NEXTST
+	LBRA	APPLYNEXT
+AI_GR	LDA	W_BLKR,U
+	LBNE	APPLYNEXT
+	LDA	#ST_WALKR
+	STA	NEXTST
+	LBRA	APPLYNEXT
+
+CHKUP	LDA	W_OVLAD,U
+	BEQ	CU_X
+	LDA	W_CHARY,U
+	CMPA	PETER+W_CHARY
+	BLO	CU_X
+	BEQ	CU_R
+CU_GO	LDA	#ST_CLIMBUP
+	STA	NEXTST
+CU_X	RTS
+CU_R	JSR	RND
+	CMPA	#LADDER_CHANCE
+	BLO	CU_GO
+	RTS
+
+CHKDOWN	LDA	W_LADBELOW,U
+	BEQ	CD_XX
+	LDA	PETER+W_CHARY
+	CMPA	W_CHARY,U
+	BLO	CD_XX
+	BEQ	CD_R
+CD_GO	LDA	#ST_CLIMBDOWN
+	STA	NEXTST
+CD_XX	RTS
+CD_R	JSR	RND
+	CMPA	#LADDER_CHANCE
+	BLO	CD_GO
+	RTS
+
+* ENEMY.HandleLost
+HANDLELOST	LDA	W_ONFLOOR,U
+	ADDA	W_OVLAD,U
+	BNE	HL_OK
+HL_SKIP	LDA	W_POSX,U
+	CMPA	#128
+	BLO	HL_LEFT
+	CMPA	#222
+	BHS	HL_UP2
+HL_RIGHT	JMP	ESETWALKR
+HL_UP2	LDA	W_OFFX,U
+	CMPA	#6
+	BNE	HL_RIGHT
+	JMP	ESETCLIMBU
+HL_LEFT	CMPA	#35
+	BLO	HL_UP
+HL_GOL	JMP	ESETWALKL
+HL_UP	LDA	W_OFFX,U
+	CMPA	#6
+	BNE	HL_GOL
+	JMP	ESETCLIMBU
+HL_OK	LDA	#S_AI
+	STA	W_ESTATE,U
+	RTS
+*---------------------------------------------------------------- pepper (M3b)
+* Peter's pepper: peter_pepper.asm / CheckFire.  Up to 3 flying peppers live in the 3 sprite slots PEPS
+* (walker-sized records: W_POSX/W_POSY = PepperX/Y, W_START = FrameOffset, W_PSTG = PepperFrame,
+* W_PTMR = PepperTimer, W_ESTATE = 0 active / S_NONE empty, W_FRAME = frame drawn).
+MAXPEP		EQU	3
+S_PEPPER	EQU	2
+
+SETUPPEPPER	LDA	#5
+		STA	PEPREM
+		CLR	PEPTHROWN
+		JSR	PEPCLEAR
+		JMP	DRAWPEPPER
+
+* Spawn: no pepper in flight
+PEPCLEAR	CLR	PEPTHROWN
+		LDU	#PEPS
+		LDB	#MAXPEP
+PCL_L		CLR	W_POSX,U
+		LDA	#S_NONE
+		STA	W_ESTATE,U
+		LEAU	W_SIZE,U
+		DECB
+		BNE	PCL_L
+		RTS
+
+* pepper counter on the HUD: cells (31,15) tens, (32,15) units
+DRAWPEPPER	CLRB
+		LDA	PEPREM
+DPP_T		CMPA	#10
+		BLO	DPP_U
+		SUBA	#10
+		INCB
+		BRA	DPP_T
+DPP_U		ADDA	#26
+		PSHS	B
+		LDB	#32
+		STB	PUTX
+		LDB	#15
+		STB	PUTY
+		LDX	#SMAP+632
+		JSR	PUTSCR
+		PULS	B
+		TSTB
+		BEQ	DPP_Z
+		ADDB	#26
+		TFR	B,A
+		BRA	DPP_S
+DPP_Z		CLRA
+DPP_S		LDB	#31
+		STB	PUTX
+		LDX	#SMAP+631
+		JMP	PUTSCR
+
+* PETER.CheckFire (called after Control)
+CHECKFIRE	LDA	FIRECD
+		BEQ	CF_R
+		DEC	FIRECD
+		RTS
+CF_R		LDA	JOY
+		BITA	#JF
+		BEQ	CF_X
+		JSR	THROWPEPPER
+		LDA	#5
+		STA	FIRECD
+CF_X		RTS
+
+THROWPEPPER	LDA	PEPREM
+		BNE	TPP_SOME
+		LDA	#SFX_MISFIRE
+		JMP	SNDPLAY
+TPP_SOME
+		LDA	PEPTHROWN
+		CMPA	#MAXPEP
+		LBHS	TPP_X
+		LDU	#PEPS		; FindFreeSlot
+		LDB	#MAXPEP
+TPP_F		LDA	W_POSX,U
+		BEQ	TPP_FOUND
+		LEAU	W_SIZE,U
+		DECB
+		BNE	TPP_F
+		RTS
+TPP_FOUND	INC	PEPTHROWN
+		LDA	#SFX_THROW
+		JSR	SNDPLAY
+		DEC	PEPREM
+		PSHS	U
+		JSR	DRAWPEPPER
+		PULS	U
+		LDB	LASTDIR
+		LDX	#PEPXOFF
+		LDA	B,X
+		ADDA	PETER+W_POSX
+		STA	W_POSX,U
+		LDX	#PEPYOFF
+		LDA	B,X
+		ADDA	PETER+W_POSY
+		STA	W_POSY,U
+		LDA	PETER+W_STATE
+		CMPA	#ST_THROW
+		BEQ	TPP_NB
+		STA	PEPPREV		; backup of Peter's state, frame, end and start
+		LDA	PETER+W_FRAME
+		STA	PEPPREV+1
+		LDA	PETER+W_END
+		STA	PEPPREV+2
+		LDA	PETER+W_START
+		STA	PEPPREV+3
+TPP_NB		LDX	#PEPSTART
+		LDA	B,X
+		STA	W_START,U
+		STA	W_FRAME,U
+		CLR	W_PSTG,U
+		LDA	#4
+		STA	W_PTMR,U
+		CLR	W_ESTATE,U	; visible
+* SetThrow
+		LDU	#PETER
+		LDA	W_STATE,U
+		CMPA	#ST_THROW
+		LBEQ	TPP_X
+		LDA	#ST_THROW
+		STA	W_STATE,U
+		LDX	#THROWFR
+		LDA	B,X
+		STA	W_START,U
+		STA	W_FRAME,U
+		STA	W_END,U
+		LDA	#5
+		STA	W_DELAY,U
+TPP_X		RTS
+
+* Control, state ST_THROW (U = PETER): back to the previous state when the throw delay is over
+HANDLETHROW	LDA	W_DELAY,U
+		BNE	HTH_X
+		LDA	PEPPREV
+		STA	W_STATE,U
+		LDA	PEPPREV+1
+		STA	W_FRAME,U
+		LDA	PEPPREV+2
+		STA	W_END,U
+		LDA	PEPPREV+3
+		STA	W_START,U
+HTH_X		RTS
+
+* PETER.UpdatePepper
+UPDATEPEPPER	LDA	PEPTHROWN
+		BEQ	UPP_X
+		LDU	#PEPS
+		LDB	#MAXPEP
+UPP_L		PSHS	B
+		LDA	W_POSX,U
+		BEQ	UPP_N
+		LDA	W_PTMR,U
+		BEQ	UPP_RDY
+		DEC	W_PTMR,U
+		BRA	UPP_N
+UPP_RDY		LDA	W_PSTG,U
+		INCA
+		CMPA	#4
+		BLO	UPP_OK
+		CLR	W_POSX,U	; RemovePepper
+		LDA	#S_NONE
+		STA	W_ESTATE,U
+		DEC	PEPTHROWN
+		BRA	UPP_N
+UPP_OK		STA	W_PSTG,U
+		ADDA	W_START,U
+		STA	W_FRAME,U
+		LDA	#4
+		STA	W_PTMR,U
+		JSR	CHECKENEMIES
+UPP_N		LEAU	W_SIZE,U
+		PULS	B
+		DECB
+		BNE	UPP_L
+UPP_X		RTS
+
+* PETER.CheckEnemies / CheckEnemy for the pepper in U (box 26 x 22)
+CHECKENEMIES	LDY	#ENEMIES
+		LDB	#ENEMIES_N
+PCE_L		LDA	W_ESTATE,Y
+		BMI	PCE_X
+		CMPA	#S_PEPPER
+		BEQ	PCE_C
+		CMPA	#S_AI
+		BNE	PCE_N
+PCE_C		LDA	W_POSY,Y
+		SUBA	W_POSY,U
+		ADDA	#11
+		CMPA	#22
+		BHS	PCE_N
+		LDA	W_POSX,Y
+		SUBA	W_POSX,U
+		ADDA	#13
+		CMPA	#26
+		BHS	PCE_N
+* ENEMY.MakePeppered
+		PSHS	B
+		LDB	W_TYPE,Y
+		LDX	#STUNFR
+		LDA	B,X
+		INCA
+		STA	W_FRAME,Y
+		LDA	#50
+		STA	W_PTMR,Y
+		CLR	W_PSTG,Y
+		LDA	#1
+		STA	W_DELAY,Y
+		LDA	#S_PEPPER
+		STA	W_ESTATE,Y
+		PULS	B
+PCE_N		LEAY	W_SIZE,Y
+		DECB
+		BNE	PCE_L
+PCE_X		RTS
+
+* ENEMY.HandlePeppered (U = enemy)
+HANDLEPEPPERED	INC	W_DELAY,U
+		LDA	W_PTMR,U
+		BEQ	HPP_RDY
+		DEC	W_PTMR,U
+		RTS
+HPP_RDY		LDA	W_FRAME,U
+		EORA	#1
+		STA	W_FRAME,U
+		INC	W_PSTG,U
+		LDA	W_PSTG,U
+		CMPA	#8
+		BHS	HPP_REV
+		LDA	#16
+		STA	W_PTMR,U
+		RTS
+HPP_REV		LDA	#S_AI
+		STA	W_ESTATE,U
+		LDA	W_START,U
+		STA	W_FRAME,U
+		CLR	W_DELAY,U
+		RTS
+
+PEPXOFF		FCB	242,14,0,0
+PEPYOFF		FCB	0,0,240,12
+PEPSTART	FCB	102,106,114,110
+THROWFR		FCB	29,30,32,118
+STUNFR		FCB	54,84,70
+*---------------------------------------------------------------- burgers <-> enemies (M3c)
+* ride (burger_tread.asm CheckEnemies, enemy_ride.asm), stun (enemy_stun.asm), whack
+* (walker_collisions.asm CheckBurger, burger_whack.asm), dead / respawn (enemy_dead.asm, enemy.asm),
+* drop scores (score.asm).  Score popups and sound are not implemented.
+S_RIDE		EQU	3
+S_STUN		EQU	4
+
+* score tables: SCORE.ScoreL/M/H (types 0 = burger, 1..3 = enemy killed, 7.. = enemies dropped)
+SCT_L		FCB	$50,0,0,0,0,0,0,0,0,0,0,0,0
+SCT_M		FCB	$00,$01,$03,$02,$05,$10,$15,$05,$10,$20,$40,$80,$60
+SCT_H		FCB	0,0,0,0,0,0,0,0,0,0,0,0,1
+STARTDEAD	FCB	50,80,66
+SCOREFR		FCB	89,91,90
+
+* burger.asm CheckFallScore (layer LID): EnemiesDropped is not cleared, as in the original
+CHKFALLSC	LDB	LID
+		LDX	#LDROP
+		LDA	B,X
+		BEQ	CFS_X
+		ADDA	#6
+		JMP	ADDSCT
+CFS_X		RTS
+
+* burger_tread.asm CheckEnemies (layer LID)
+CHKENEMIES	LDB	LID
+		LDX	#LDROP
+		CLR	B,X
+		LDU	#ENEMIES
+		CLR	CEY
+CEN_L		LDB	LID
+		LDA	W_STATE,U
+		BEQ	CEN_N
+		CMPA	#ST_CLIMBIDLE
+		BHS	CEN_N
+		LDX	#LCY
+		LDA	B,X
+		SUBA	W_CHARY,U
+		CMPA	#255
+		BNE	CEN_N
+		LDA	W_CHARX,U
+		INCA
+		LDX	#LCX
+		SUBA	B,X
+		BMI	CEN_N
+		CMPA	#4
+		BHS	CEN_N
+* (the original tests OffsetX = 6 for A = 0 after 'cmp #4 / bne NotZero': always taken, so no test)
+CEN_NZ		LDX	#LSMASH
+		LDA	B,X
+		BNE	CEN_AS
+		INCA
+CEN_AS		INCA
+		STA	B,X
+		LDA	W_POSY,U
+		ADDA	#3
+		STA	W_POSY,U
+		LDX	#LDROPID
+		LDA	CEY
+		STA	B,X
+		LDA	#S_RIDE
+		STA	W_ESTATE,U
+		STA	W_DELAY,U
+		STB	W_ONB,U
+		LDX	#LDROP
+		INC	B,X
+* the original then writes 0 to WALKERS.CharY[layer id] (arrays CharY, OffsetX, OffsetY are contiguous)
+		TFR	B,A
+		CMPA	#7
+		BHS	CEN_C1
+		LDB	#W_CHARY
+		BRA	CEN_CP
+CEN_C1		CMPA	#14
+		BHS	CEN_C2
+		SUBA	#7
+		LDB	#W_OFFX
+		BRA	CEN_CP
+CEN_C2		SUBA	#14
+		CMPA	#7
+		BHS	CEN_N		; layers >= 21: the original hits CanExitLadder (unused) / Frame (bogus frame): skipped
+		LDB	#W_OFFY
+CEN_CP		PSHS	B
+		LDB	#W_SIZE
+		MUL
+		ADDD	#ENEMIES
+		TFR	D,X
+		PULS	B
+		CLR	B,X
+CEN_N		LEAU	W_SIZE,U
+		INC	CEY
+		LDA	CEY
+		CMPA	#ENEMIES_N
+		LBLO	CEN_L
+			LDB	LID
+		LDX	#LDROP
+		LDA	B,X
+		BEQ	CEN_Q
+		LDA	#SFX_FALL
+		JSR	SNDPLAY
+CEN_Q		RTS
+
+* walker_collisions.asm CheckBurger (enemies, U): burger chars (>= 46) in the 3 cells above/right
+CHECKBURGER	LDA	W_POSY,U
+		CMPA	PETER+W_POSY
+		LBEQ	CBU_X
+		LDA	W_CHARY,U
+		DECA
+		BPL	CBU_Y
+		CLRA
+CBU_Y		ASLA
+		LDX	#ROW40
+		LDD	A,X
+		ADDB	W_CHARX,U
+		ADCA	#0
+		SUBD	#79
+		LBMI	CBU_X		; (outside the screen RAM: no burger)
+		ADDD	#SMAP
+		TFR	D,X
+		LDY	#BMARK+128
+		LDB	,X
+		LDA	B,Y
+		BITA	#1
+		BEQ	CBU_2
+		LDA	#3
+		BRA	CBU_GC
+CBU_2		LDB	40,X
+		LDA	B,Y
+		BITA	#1
+		BEQ	CBU_1
+		LDA	#2
+		BRA	CBU_GC
+CBU_1		LDB	80,X
+		LDA	B,Y
+		BITA	#1
+		LBEQ	CBU_X
+		LDA	#1
+CBU_GC		STA	CBUA
+		LDA	W_CHARX,U
+		INCA
+		LDB	#21
+		CMPA	#21
+		BHS	CBU_T
+		LDB	#15
+		CMPA	#15
+		BHS	CBU_T
+		LDB	#9
+		CMPA	#9
+		BHS	CBU_T
+		LDB	#3
+CBU_T		LDA	W_CHARY,U
+		SUBA	CBUA
+		STD	CBUT		; CBUT = TreadStartY, CBUT+1 = TreadStartX
+		CLRB
+CBU_L		LDX	#LSTATE
+		LDA	B,X
+		BMI	CBU_X
+		CMPA	#STATE_FALLING
+		BNE	CBU_N
+		LDX	#LCX
+		LDA	B,X
+		CMPA	CBUT+1
+		BNE	CBU_N
+		LDX	#LCY
+		LDA	B,X
+		CMPA	CBUT
+		BNE	CBU_N
+* ENEMY.MakeDead
+		CLR	W_DEAD,U
+		LDB	W_TYPE,U
+		LDX	#STARTDEAD
+		LDA	B,X
+		STA	W_FRAME,U
+		STA	W_START,U
+		LDA	#5
+		STA	W_DTMR,U
+		LDA	#SFX_CRUSH
+		JSR	SNDPLAY
+		RTS
+CBU_N		INCB
+		CMPB	#MAXL
+		BLO	CBU_L
+CBU_X		RTS
+
+* ENEMY.HandleRide
+HANDLERIDE	INC	W_DELAY,U
+		LDB	W_ONB,U
+		LDX	#LSTATE
+		LDA	B,X
+		BEQ	HRD_DONE	; STATE_STILL
+		CMPA	#STATE_COMPLETE
+		BEQ	HRD_DONE
+		LDX	#LPM
+		LDA	B,X
+		BEQ	HRD_X
+		ADDA	W_POSY,U
+		STA	W_POSY,U
+HRD_X		RTS
+HRD_DONE	JSR	CALCOFFS_E
+		JSR	ATTACHFLOOR
+		LDA	#S_STUN
+		STA	W_ESTATE,U
+		LDB	W_TYPE,U
+		LDX	#STUNFR
+		LDA	B,X
+		STA	W_FRAME,U
+		LDA	#180
+		STA	W_DELAY,U
+		LDA	#255
+		STA	W_ONB,U
+		RTS
+
+* ENEMY.HandleStunned
+HANDLESTUN	LDA	W_DELAY,U
+		BNE	HST_X
+		LDA	#S_AI
+		STA	W_ESTATE,U
+		JSR	CALCOFFS_E
+		JMP	HL_SKIP
+HST_X		RTS
+
+* ENEMY.HandleDead
+HANDLEEDEAD	INC	W_DELAY,U
+		LDA	W_DTMR,U
+		BEQ	HED_READY
+		DEC	W_DTMR,U
+		RTS
+HED_READY	INC	W_DEAD,U
+		LDA	W_DEAD,U
+		CMPA	#4
+		BHS	HED_4
+		INC	W_FRAME,U
+		LDA	#5
+		STA	W_DTMR,U
+		RTS
+HED_4		BNE	HED_RESP
+		LDB	W_TYPE,U
+		LDX	#SCOREFR
+		LDA	B,X
+		STA	W_FRAME,U
+		LDA	#40
+		STA	W_DTMR,U
+		TFR	B,A
+		INCA
+		JMP	ADDSCT
+HED_RESP	JSR	RESETSTATE
+		JSR	RESPAWNENEMY
+		LDA	#100
+		STA	W_DELAY,U
+		RTS
+
+* WALKERS.ResetState
+RESETSTATE	CLR	W_STATE,U
+		CLR	W_BLKL,U
+		CLR	W_BLKR,U
+		CLR	W_OVLAD,U
+		CLR	W_ONFLOOR,U
+		CLR	W_JERK,U
+		CLR	W_LADBELOW,U
+		CLR	W_OFFNEXT,U
+		CLR	W_DELAY,U
+		CLR	W_FRAME,U
+		CLR	W_SPEED,U
+		CLR	W_OFFY,U
+		CLR	W_OFFX,U
+		LDA	#255
+		STA	W_DEAD,U
+		RTS
+
+* ENEMY.RespawnEnemy / SpawnEnemy: type of the own slot, row/side of the next entry (round robin)
+RESPAWNENEMY	TFR	U,D
+		SUBD	#ENEMIES
+		LSRB
+		LSRB
+		LSRB
+		LSRB
+		LSRB
+		STB	RSIDX
+RSP_E		INC	RESPAWNING
+		LDB	RSIDX
+		ADDB	LVBASE
+		LDX	#SP_TYPE
+		LDA	B,X
+		STA	W_TYPE,U
+		LDX	#SP_DELAY
+		LDA	B,X
+		STA	W_DELAY,U
+		CLR	W_ESTATE,U	; ENEMY_WAIT_SPAWN
+		LDA	#1
+		STA	W_ONFLOOR,U
+		CLR	W_PROC,U
+		LDA	#128
+		STA	W_POSXF,U
+		STA	W_POSYF,U
+		LDA	RESPAWNING
+		BEQ	RSP_Y
+		LDA	RESPAWNID
+		INCA
+		CMPA	ENN
+		BLO	RSP_OK
+		CLRA
+RSP_OK		STA	RESPAWNID
+		TFR	A,B
+		ADDB	LVBASE
+RSP_Y		LDX	#SP_ROW
+		LDA	B,X
+		ASLA
+		ASLA
+		ASLA
+		ADDA	#47
+		STA	W_POSY,U
+		LDX	#SP_SIDE
+		LDA	B,X
+		BNE	RSP_R
+		LDA	#1
+		STA	W_POSX,U
+		JMP	ESETWALKR
+RSP_R		LDA	#255
+		STA	W_POSX,U
+		JMP	ESETWALKL
+*---------------------------------------------------------------- sound (M4)
+* 6-bit DAC on PIA port B ($A7CD, DDRB = $3F: bits 0-5 out, bit 6 fire / bit 7 in) [V: from the user].
+* No audio-rate timer is known, so the sound is played as a short burst of samples at the start
+* of every 50 Hz tick (right after WAITVBL, IRQ masked): SNDTICK reads the next 4-byte frame of
+* the effect (wave, phase increment, amplitude), then writes SND_N samples straight to the DAC
+* (DDS phase accumulator, triangle or LFSR noise, amplitude by MUL) and returns the DAC to the
+* middle level 32.  One voice, effects replace each other by priority (SFXPRI).
+* Sample rate = 1 MHz / loop cycles (53 triangle, ~58 noise); phase increments rescaled from original.
+* figures to compute the phase increments.  [DA VERIFICARE: CPU clock / wait states -> pitch]
+SND_N		EQU	64		; samples per burst (~3.8 ms of the 20 ms tick)
+SND_MID		EQU	32		; DAC rest level
+
+* DDRB = $3F as in the user's sequence (CRB bit2 = 0 -> DDR, then back to 1 -> data register)
+SNDINIT		LDA	PIA_CRB
+		ANDA	#$FB
+		STA	PIA_CRB
+		LDB	#$3F
+		STB	PIA_PRB
+		ORA	#4
+		STA	PIA_CRB
+		LDA	#SND_MID
+		STA	PIA_PRB
+		CLR	SNDPRI
+		LDX	#0
+		STX	SNDPTR
+		STX	SPH
+		LDX	#$ACE1
+		STX	SLFSR
+		RTS
+
+* start effect A (SFX_xxx) unless a higher priority one is playing; preserves A,B,X
+SNDPLAY		TST	MUSON
+		BEQ	SP_G
+		RTS
+SP_G		PSHS	A,B,X
+		TFR	A,B
+		LDX	#SFXPRI
+		LDA	B,X
+		CMPA	SNDPRI
+		BLO	SP_X
+		STA	SNDPRI
+		ASLB
+		LDX	#SFXTAB
+		LDX	B,X
+		STX	SNDPTR
+SP_X		PULS	A,B,X,PC
+
+* called once per tick after WAITVBL
+SNDTICK		TST	MUSON
+		LBNE	MUSTICK
+		LDX	SNDPTR
+		BEQ	ST_RTS
+		LDA	,X
+		CMPA	#$FF
+		BEQ	ST_END
+		STA	SWAVE
+		LDD	1,X
+		STD	SINC
+		LDA	3,X
+		STA	SAMP
+		LEAX	4,X
+		STX	SNDPTR
+		LSRA
+		LSRA
+		NEGA
+		ADDA	#SND_MID	; BASE = 32 - amp/4: the wave is centred on the rest level
+		STA	SBASE
+		PSHS	CC
+		ORCC	#$50
+		LDX	#SND_N
+		LDU	#PIA_PRB
+		LDA	SWAVE
+		BNE	NOISELOOP
+TRILOOP		LDD	SPH
+		ADDD	SINC
+		STD	SPH
+		TSTA
+		BPL	TL_1
+		COMA
+TL_1		LDB	SAMP
+		MUL
+		ADDA	SBASE
+		STA	,U
+		LEAX	-1,X
+		BNE	TRILOOP
+		BRA	ST_DONE
+NOISELOOP	LDD	SPH
+		ADDD	SINC
+		STD	SPH
+		BCC	NL_1
+		LDD	SLFSR
+		LSRA
+		RORB
+		BCC	NL_0
+		EORA	#$B4
+NL_0		STD	SLFSR
+NL_1		LDA	SLFSR
+		ANDA	#$7F
+		LDB	SAMP
+		MUL
+		ADDA	SBASE
+		STA	,U
+		LEAX	-1,X
+		BNE	NOISELOOP
+ST_DONE		LDA	#SND_MID
+		STA	,U
+		PULS	CC
+ST_RTS		RTS
+ST_END		LDX	#0
+		STX	SNDPTR
+		CLR	SNDPRI
+		RTS
+
+* generated by tools/make_sfx.py from the C64 GoatTracker instruments -- do not edit
+* per frame (50 Hz): WAVE (0 tri, 1 noise), INC hi, INC lo, AMP (0..127); WAVE=$FF ends
+
+SFX_TREAD	EQU	0
+SFX_BOUNCE	EQU	1
+SFX_COIN	EQU	2
+SFX_CRUSH	EQU	3
+SFX_MOVE	EQU	4
+SFX_LETTER	EQU	5
+SFX_END	EQU	6
+SFX_BONUS	EQU	7
+SFX_BONUSGOT	EQU	8
+SFX_EXTRA	EQU	9
+SFX_THROW	EQU	10
+SFX_MISFIRE	EQU	11
+SFX_FALL	EQU	12
+
+SFXTAB
+	FDB	SFXD_TREAD
+	FDB	SFXD_BOUNCE
+	FDB	SFXD_NONE
+	FDB	SFXD_CRUSH
+	FDB	SFXD_NONE
+	FDB	SFXD_NONE
+	FDB	SFXD_END
+	FDB	SFXD_NONE
+	FDB	SFXD_NONE
+	FDB	SFXD_EXTRA
+	FDB	SFXD_THROW
+	FDB	SFXD_MISFIRE
+	FDB	SFXD_FALL
+SFXPRI	FCB	1,2,2,5,1,1,6,3,4,6,3,3,4
+
+SFXD_NONE	FCB	$FF
+SFXD_TREAD
+	FCB	0,2,130,57
+	FCB	0,2,130,108
+	FCB	0,2,130,108
+	FCB	0,2,130,108
+	FCB	0,2,252,108
+	FCB	0,2,252,108
+	FCB	0,2,252,108
+	FCB	0,2,252,89
+	FCB	0,2,252,70
+	FCB	0,2,252,51
+	FCB	0,2,252,32
+	FCB	0,2,252,13
+	FCB	0,2,252,0
+	FCB	$FF
+SFXD_BOUNCE
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,108
+	FCB	0,1,198,99
+	FCB	0,1,198,90
+	FCB	0,1,198,81
+	FCB	0,1,198,72
+	FCB	0,1,198,63
+	FCB	0,1,198,54
+	FCB	0,1,198,45
+	FCB	0,1,198,36
+	FCB	0,1,198,27
+	FCB	0,1,198,18
+	FCB	0,1,198,9
+	FCB	0,1,198,0
+	FCB	$FF
+SFXD_CRUSH
+	FCB	0,1,253,32
+	FCB	0,2,60,64
+	FCB	0,2,130,96
+	FCB	0,2,208,108
+	FCB	0,3,41,108
+	FCB	0,3,140,108
+	FCB	0,3,252,108
+	FCB	0,4,120,108
+	FCB	0,5,5,108
+	FCB	0,5,162,108
+	FCB	0,6,83,108
+	FCB	0,7,25,108
+	FCB	0,7,247,108
+	FCB	0,8,241,108
+	FCB	0,8,241,89
+	FCB	0,8,241,70
+	FCB	0,8,241,51
+	FCB	0,8,241,32
+	FCB	0,8,241,13
+	FCB	0,8,241,0
+	FCB	$FF
+SFXD_END
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,189,108
+	FCB	0,4,189,108
+	FCB	0,4,189,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,3,194,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,56,108
+	FCB	0,4,189,108
+	FCB	0,4,189,108
+	FCB	0,4,189,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,18
+	FCB	0,5,5,0
+	FCB	$FF
+SFXD_EXTRA
+	FCB	0,10,9,108
+	FCB	0,10,9,108
+	FCB	0,10,9,108
+	FCB	0,10,9,18
+	FCB	0,10,9,0
+	FCB	0,10,9,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	0,25,76,0
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,108
+	FCB	0,25,76,18
+	FCB	0,25,76,0
+	FCB	$FF
+SFXD_THROW
+	FCB	1,62,38,57
+	FCB	1,98,167,108
+	FCB	1,98,167,18
+	FCB	1,98,167,0
+	FCB	1,156,153,57
+	FCB	1,98,167,108
+	FCB	1,98,167,18
+	FCB	1,98,167,0
+	FCB	1,156,153,57
+	FCB	1,224,247,108
+	FCB	1,98,167,18
+	FCB	1,98,167,0
+	FCB	$FF
+SFXD_MISFIRE
+	FCB	1,24,169,32
+	FCB	1,78,76,64
+	FCB	1,224,247,96
+	FCB	0,4,56,108
+	FCB	0,4,56,18
+	FCB	0,4,56,0
+	FCB	$FF
+SFXD_FALL
+	FCB	0,45,19,27
+	FCB	0,17,227,54
+	FCB	0,14,51,81
+	FCB	0,11,68,108
+	FCB	0,10,9,108
+	FCB	0,10,9,108
+	FCB	0,8,241,108
+	FCB	0,8,241,108
+	FCB	0,7,247,108
+	FCB	0,7,247,108
+	FCB	0,7,25,108
+	FCB	0,7,25,108
+	FCB	0,6,83,108
+	FCB	0,6,83,108
+	FCB	0,5,162,108
+	FCB	0,5,162,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,5,5,108
+	FCB	0,4,120,108
+	FCB	0,4,120,108
+	FCB	0,3,252,108
+	FCB	0,3,252,108
+	FCB	0,3,140,108
+	FCB	0,3,140,108
+	FCB	0,3,41,108
+	FCB	0,3,41,108
+	FCB	0,3,41,18
+	FCB	0,3,41,0
+	FCB	$FF
+*---------------------------------------------------------------- music (M7)
+* Melodic jingles for the "static" moments (level start, Peter's death, level complete, game over): the three
+* C64 SID voices of the GoatTracker song (triangle waves, ADSR) mixed on the 6-bit DAC.  The sequencer is
+* MUSTICK, called once per 50 Hz tick (by SNDTICK when MUSON <> 0): it advances the song (rows of MRT ticks),
+* sets the amplitude of every voice for this tick (envelope table MENV by ticks since the note started,
+* hard restart = 2 silent ticks before a new note, like the GoatTracker gate timer) and then writes MUSN samples
+* to the DAC (3 x DDS phase accumulator, triangle, amplitude by MUL).  While a song plays the SFX are muted.
+*   MUSPLAY  A = MS_xxx: non-blocking (burst MUSN_NB samples / tick: the game keeps running)
+*   MUSPLAYB A = MS_xxx: same with the long burst (use when the caller only waits: MUSBLOCK, GAMEOVER)
+*   MUSBLOCK A = MS_xxx: play the whole song waiting for the vertical blank (the game is paused)
+* Sample loop = 143 cycles (3 voices) -> 6993 Hz; NOTEINC rescaled from 161 cycles.
+* [DA VERIFICARE: CPU clock / wait states -> pitch and the time budget of a burst]
+MUSN_NB		EQU	45		; samples per tick while the game runs (6.4 ms)
+MUSN_BLK	EQU	101		; samples per tick while only waiting (14.4 ms of the 20 ms)
+
+* voice record (9 bytes): +0 PTR next row code, +2 PH phase, +4 INC, +6 TK ticks since the note ($FF = idle),
+* +7 INS (offset into MENV: 0 / 16), +8 AMP (0..42)
+MUSPLAY		PSHS	A,B,X,Y,U
+		ASLA
+		LDX	#MSNGTAB
+		LDX	A,X
+		LDA	,X+
+		STA	MNROWS
+		STX	MTEMPO
+		LDB	MNROWS
+		ABX			; X = voice 0 stream
+		LDU	#MV0
+		LDA	#3
+MP_V		STX	,U
+		CLR	2,U
+		CLR	3,U
+		CLR	4,U
+		CLR	5,U
+		LDB	#$FF
+		STB	6,U
+		CLR	7,U
+		CLR	8,U
+		LDB	MNROWS
+		ABX
+		LEAU	9,U
+		DECA
+		BNE	MP_V
+		CLR	MROW
+		CLR	MRT
+		LDX	#MUSN_NB
+		STX	MUSN
+		LDX	#0
+		STX	SNDPTR
+		CLR	SNDPRI
+		LDA	#1
+		STA	MUSON
+		PULS	A,B,X,Y,U,PC
+
+MUSPLAYB	PSHS	X
+		BSR	MUSPLAY
+		LDX	#MUSN_BLK
+		STX	MUSN
+		PULS	X,PC
+
+MUSBLOCK	BSR	MUSPLAYB
+MB_L		JSR	WAITVBL
+		BSR	MUSTICK
+		TST	MUSON
+		BNE	MB_L
+		RTS
+
+MUSTICK		LDA	MUSON
+		BEQ	MT_RTS
+		LDA	MRT
+		LBNE	MT_PLAY
+		LDB	MROW
+		CMPB	MNROWS
+		BLO	MT_ROW
+		CLR	MUSON		; song finished
+		LDA	#SND_MID
+		STA	PIA_PRB
+MT_RTS		RTS
+* new row: tempo, then one code per voice (0 continue, 1 gate off, 2+ new note, +$80 instrument 2)
+MT_ROW		LDX	MTEMPO
+		LDA	B,X
+		STA	MRT
+		INC	MROW
+		LDU	#MV0
+		LDA	#3
+MT_V		PSHS	A
+		LDX	,U
+		LDA	,X+
+		STX	,U
+		TSTA
+		BEQ	MT_VX
+		CMPA	#1
+		BNE	MT_NOTE
+		LDB	7,U		; gate off: jump to the release part of the envelope
+		LSRB
+		LSRB
+		LSRB
+		LSRB
+		LDX	#GOFFT
+		LDB	B,X
+		CMPB	6,U
+		BLS	MT_VX
+		STB	6,U
+		BRA	MT_VX
+MT_NOTE		TFR	A,B
+		ANDB	#$7F
+		SUBB	#2
+		ASLB
+		LDX	#NOTEINC
+		LDX	B,X
+		STX	4,U
+		CLR	6,U
+		LDB	#16
+		TSTA
+		BMI	MT_I1
+		CLRB
+MT_I1		STB	7,U
+MT_VX		LEAU	9,U
+		PULS	A
+		DECA
+		BNE	MT_V
+* amplitude of every voice for this tick
+MT_PLAY		LDU	#MV0
+		LDA	#3
+MT_A		PSHS	A
+		LDB	6,U
+		CMPB	#$FF
+		BEQ	MT_Z
+		LDA	MRT
+		CMPA	#2
+		BHI	MT_NH
+		LDA	MROW
+		CMPA	MNROWS
+		BHS	MT_NH
+		LDX	,U
+		LDA	,X
+		CMPA	#2
+		BHS	MT_Z		; hard restart: next row has a new note
+MT_NH		CMPB	#15
+		BLS	MT_E
+		LDB	#15
+MT_E		LDX	#MENV
+		LDA	7,U
+		LEAX	A,X
+		LDA	B,X
+		BRA	MT_S
+MT_Z		CLRA
+MT_S		STA	8,U
+		LDB	6,U
+		CMPB	#100
+		BHS	MT_NI
+		INC	6,U
+MT_NI		LEAU	9,U
+		PULS	A
+		DECA
+		BNE	MT_A
+		LDA	MV0+8
+		ADDA	MV1+8
+		ADDA	MV2+8
+		BEQ	MT_DONE		; silence: the DAC is already at rest
+		LSRA
+		LSRA
+		NEGA
+		ADDA	#SND_MID	; BASE = 32 - sum/4: centred on the rest level
+		STA	MBASE
+		PSHS	CC
+		ORCC	#$50
+		LDU	#PIA_PRB
+		LDX	MUSN
+MIXL		LDD	MV0+2
+		ADDD	MV0+4
+		STD	MV0+2
+		TSTA
+		BPL	MX0
+		COMA
+MX0		LDB	MV0+8
+		MUL
+		STA	MMIX
+		LDD	MV1+2
+		ADDD	MV1+4
+		STD	MV1+2
+		TSTA
+		BPL	MX1
+		COMA
+MX1		LDB	MV1+8
+		MUL
+		ADDA	MMIX
+		STA	MMIX
+		LDD	MV2+2
+		ADDD	MV2+4
+		STD	MV2+2
+		TSTA
+		BPL	MX2
+		COMA
+MX2		LDB	MV2+8
+		MUL
+		ADDA	MMIX
+		ADDA	MBASE
+		STA	,U
+		LEAX	-1,X
+		BNE	MIXL
+		LDA	#SND_MID
+		STA	,U
+		PULS	CC
+MT_DONE		DEC	MRT
+		RTS
+* generated by tools/make_music.py from assets/music/burger.sng -- do not edit
+* sample loop = 143 cycles -> fs = 6993 Hz;  AMPMAX = 42
+
+MS_START	EQU	0
+MS_WIN	EQU	1
+MS_DEAD	EQU	2
+MS_GAMEOVER	EQU	3
+
+MSNGTAB	FDB	MSONG_START
+	FDB	MSONG_WIN
+	FDB	MSONG_DEAD
+	FDB	MSONG_GAMEOVER
+
+* inc = f / fs * 65536, C-3 (130.8 Hz) ... B-6
+NOTEINC
+	FDB	1226,1299,1376,1458,1545,1636,1734,1837
+	FDB	1946,2062,2184,2315,2451,2598,2753,2916
+	FDB	3089,3273,3468,3674,3892,4124,4369,4628
+	FDB	4904,5195,5504,5832,6178,6546,6935,7347
+	FDB	7784,8247,8737,9257,9807,10391,11008,11663
+	FDB	12357,13091,13870,14694,15568,16494,17475,18514
+
+* amplitude per tick since note on (16 entries per instrument; gate off after GOFFT[ins] ticks)
+MENV
+	FCB	38,28,25,25,0,0,0,0,0,0,0,0,0,0,0,0
+	FCB	17,42,42,42,42,42,42,42,31,12,5,2,1,0,0,0
+GOFFT	FCB	4,8
+MSONG_START	FCB	32
+	FCB	5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
+	FCB	5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
+	FCB	153,0,156,0,156,0,154,153,154,0,158,0,158,0,156,154
+	FCB	156,0,160,0,160,0,158,160,161,156,158,156,0,0,0,0
+	FCB	9,0,13,0,16,0,0,0,11,0,14,0,18,0,0,0
+	FCB	20,0,11,0,14,0,18,0,21,0,18,0,16,0,0,0
+	FCB	149,0,153,0,153,0,151,149,151,0,154,0,154,0,153,151
+	FCB	153,0,156,0,156,0,142,144,158,153,154,153,0,0,0,0
+MSONG_WIN	FCB	60
+	FCB	3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3
+	FCB	3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3
+	FCB	3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3
+	FCB	3,3,3,3,3,3,3,3,3,3,3,3
+	FCB	153,0,0,0,0,0,0,0,154,0,0,0,153,0,0,0
+	FCB	151,0,0,150,0,151,0,158,0,0,156,0,154,0,0,0
+	FCB	153,0,0,0,156,0,0,0,158,0,0,0,160,0,0,0
+	FCB	161,0,0,160,158,0,161,0,1,0,0,0
+	FCB	137,0,0,0,137,0,0,0,139,0,0,0,141,0,0,0
+	FCB	142,0,0,0,142,0,0,0,142,0,0,0,142,0,0,0
+	FCB	141,0,0,0,141,0,0,0,139,0,0,0,139,0,0,0
+	FCB	137,0,1,0,0,0,0,0,0,0,0,0
+	FCB	0,0,0,0,148,149,0,153,151,0,0,0,149,0,0,0
+	FCB	149,0,0,149,0,149,0,149,0,0,149,0,149,0,0,0
+	FCB	149,0,0,0,151,0,0,0,153,0,0,0,154,0,0,0
+	FCB	149,0,1,0,0,0,0,0,0,0,0,0
+MSONG_DEAD	FCB	23
+	FCB	4,3,4,3,4,3,4,3,4,3,4,3,4,3,4,3
+	FCB	4,3,4,4,4,4,4
+	FCB	8,0,12,0,15,0,8,0,15,0,12,0,8,0,15,0
+	FCB	1,0,8,0,0,0,0
+	FCB	0,20,0,20,0,20,0,20,0,20,0,20,0,20,0,20
+	FCB	0,19,20,0,0,0,0
+	FCB	32,0,36,0,39,0,44,0,39,0,36,0,32,0,36,0
+	FCB	43,0,44,0,0,0,0
+MSONG_GAMEOVER	FCB	26
+	FCB	6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6
+	FCB	6,6,6,6,6,6,6,6,6,6
+	FCB	163,0,160,0,158,0,155,0,156,0,153,0,151,0,148,0
+	FCB	0,0,0,0,0,0,1,0,0,0
+	FCB	136,0,0,0,0,0,0,0,132,0,0,0,0,0,136,0
+	FCB	0,0,0,0,0,0,0,0,1,0
+	FCB	15,0,0,0,15,0,0,0,15,0,0,0,15,0,0,0
+	FCB	11,0,8,0,0,0,0,0,0,0
+*---------------------------------------------------------------- levels (M5)
+* Six maps (MapLevel = CurrentLevel mod 6) with their burger layers, their own burger cell table and the
+* enemy set of LevelID (0..11, from 12 on it repeats 6..11).  Per-level data lives in banks 3 (levels 1-3)
+* and 2 (levels 4-6), see tools/make_levels.py; LOADLEVEL copies it into RAM.
+
+PTMP		EQU	BUF+512		; scratch (BUF is free between frames; GETBANK stages in BUF+0..255)
+BASEWALK	EQU	70		; ENEMY.WALK_SPEED
+BASECLIMB	EQU	35		; ENEMY.CLIMB_SPEED
+
+* LOADLEVEL: A = map level 0..5.  Map -> MAP0, layers -> LAYDATA, TYPECHAR, and the pool cells of this level
+* (flags, black copy, 4bpp cell + its planes in CHARS4P) are scattered to their indexes (POOLIDX).
+LOADLEVEL	LDB	#3
+		MUL
+		LDX	#LEVTAB
+		ABX
+		LDA	,X
+		STA	LLBANK
+		LDX	1,X
+		STX	LLSRC
+		LDU	#97
+		LDY	#LAYDATA
+		JSR	LLFETCH
+		LDU	#260
+		LDY	#MAP0
+		JSR	LLFETCH
+		LDU	#246
+		LDY	#TYPECHAR
+		JSR	LLFETCH
+		LDU	#213
+		LDY	#PTMP
+		JSR	LLFETCH
+		LDU	#CHARFLAGS
+		JSR	LLSCAT1
+		LDU	#213
+		LDY	#PTMP
+		JSR	LLFETCH
+		LDU	#BLK
+		JSR	LLSCAT1
+		CLR	LLCELL
+		LDA	#213
+		STA	LLREM
+LL_CH		LDA	LLREM
+		BEQ	LL_X
+		CMPA	#16
+		BLS	LL_N
+		LDA	#16
+LL_N		STA	LLN		; cells in this chunk (LLSCATC counts LLN down)
+		PSHS	A
+		LDB	#16
+		MUL
+		TFR	D,U
+		LDY	#PTMP
+		JSR	LLFETCH
+		JSR	LLSCATC
+		LDA	LLREM
+		SUBA	,S+
+		STA	LLREM
+		BRA	LL_CH
+LL_X		RTS
+
+* fetch U bytes from the level block (advances LLSRC) into Y
+LLFETCH		LDA	LLBANK
+		LDX	LLSRC
+		PSHS	U
+		JSR	GETBANK
+		PULS	D
+		ADDD	LLSRC
+		STD	LLSRC
+		RTS
+
+* PTMP[0..212] -> table U [POOLIDX[k]]
+LLSCAT1		CLR	LLK
+LS1_L		LDX	#POOLIDX
+		LDB	LLK
+		ABX
+		LDB	,X
+		TFR	U,X
+		ABX
+		PSHS	X
+		LDX	#PTMP
+		LDB	LLK
+		ABX
+		LDA	,X
+		PULS	X
+		STA	,X
+		INC	LLK
+		LDA	LLK
+		CMPA	#213
+		BNE	LS1_L
+		RTS
+
+* LLN cells in PTMP -> the 16 planes of CHARS4P
+LLSCATC		LDX	#PTMP
+		STX	LLSRC2
+LSC_L		LDX	#POOLIDX
+		LDB	LLCELL
+		ABX
+		LDA	,X
+		STA	LLIDX
+		LDA	LLIDX
+		ADDA	#128		; plane offset (char+128)&255
+		TFR	A,B
+		CLRA
+		ADDD	#CHARS4P
+		STD	LLBASE
+		LDX	LLSRC2
+		LDY	#PLH
+		LDB	#16
+		STB	LLJ
+LSC_P		LDD	LLBASE
+		ADDA	,Y+
+		TFR	D,U
+		LDA	,X+
+		STA	,U
+		DEC	LLJ
+		BNE	LSC_P
+		STX	LLSRC2
+		INC	LLCELL
+		DEC	LLN
+		BNE	LSC_L
+		RTS
+PLH		FCB	0,8,1,9,2,10,3,11,4,12,5,13,6,14,7,15
+
+
+* enemies of LevelID: counts / first entry (enemy_data.asm EnemiesPerLevel, DataStart)
+ENPL		FCB	4,4,6,6,6,6,6,6,6,6,6,6
+DATAST		FCB	0,4,8,14,20,26,32,38,44,50,56,62
+SP_ROW		FCB	18,18,0,0
+		FCB	8,8,0,0
+		FCB	14,18,0,0,14,18
+		FCB	14,14,0,0,14,14
+		FCB	22,22,0,0,22,22
+		FCB	16,14,12,2,16,14
+		FCB	18,18,0,0,18,18
+		FCB	8,8,0,0,8,8
+		FCB	14,18,0,0,14,18
+		FCB	14,14,0,0,14,14
+		FCB	22,22,0,0,22,22
+		FCB	16,14,12,2,16,14
+* EGG=1 SAUSAGE=0 PICKLE=2
+SP_TYPE		FCB	1,0,0,0
+		FCB	1,0,0,0
+		FCB	2,1,0,2,0,2
+		FCB	2,0,2,0,0,0
+		FCB	2,1,2,1,1,1
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+		FCB	2,1,0,2,1,0
+SP_DELAY	FCB	0,40,111,200
+		FCB	0,34,113,201
+		FCB	0,30,60,90,146,176
+		FCB	0,60,85,130,200,255
+		FCB	0,30,85,115,195,255
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+		FCB	0,30,60,90,120,150
+* side 1 = RIGHT (spawns at the right edge, walks left), 0 = LEFT
+SP_SIDE		FCB	1,0,1,0
+		FCB	1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+		FCB	1,0,1,0,1,0
+
+* Peter spawn per map (peter.asm SpawnX / SpawnY)
+SPAWNX		FCB	127,127,127,127,175,127
+SPAWNY		FCB	192,208,224,160,224,192
+
+* LevelID -> LVBASE / ENN / ENN1 / ENN6 / ENNT (DRAWALL slot counts)
+SETLVVARS	LDB	LEVELID
+		LDX	#ENPL
+		ABX
+		LDA	,X
+		STA	ENN
+		INCA
+		STA	ENN1
+		ADDA	#3
+		STA	ENNT
+		LDA	#6
+		SUBA	ENN
+		STA	ENN6
+		LDX	#DATAST
+		LDB	LEVELID
+		ABX
+		LDA	,X
+		STA	LVBASE
+		RTS
+
+* new game: level 1 data
+NEWLEVELS	CLR	CURLVL
+		CLR	MAPLV
+		CLR	LEVELID
+		BRA	SETLVVARS
+
+* HUD: level counter, burger icons going up at columns 37/38 from row 19 (level.asm Draw)
+LEVELHUD	LDA	CURLVL
+		INCA
+		STA	HN
+		LDA	#19
+		STA	HROW
+LH_T		LDA	HN
+		CMPA	#10
+		BLO	LH_F
+		SUBA	#10
+		STA	HN
+		LDA	#23
+		LDB	#37
+		JSR	LHPUT
+		BRA	LH_T
+LH_F		LDA	HN
+		CMPA	#5
+		BLO	LH_D
+		SUBA	#5
+		STA	HN
+		LDA	#42
+		LDB	#37
+		JSR	LHPUT
+LH_D		LDA	HN
+		BEQ	LH_X
+		DEC	HN
+		LDA	#0
+		LDB	#37
+		JSR	LHPUT
+		BRA	LH_D
+LH_X		RTS
+* icon A (0 = none) at column 37, burger char at column 38, then one row up
+LHPUT		STA	HICON
+		LDA	HROW
+		BMI	LHP_X
+		TST	HICON
+		BEQ	LHP_B
+		LDA	HICON
+		LDB	#37
+		JSR	PUTAT
+LHP_B		LDA	#251		; BURGER_CHAR
+		LDB	#38
+		JSR	PUTAT
+		DEC	HROW
+LHP_X		RTS
+PUTAT		STB	PUTX
+		PSHS	A
+		LDA	HROW
+		STA	PUTY
+		LDB	#40
+		MUL
+		ADDB	PUTX
+		ADCA	#0
+		ADDD	#SMAP
+		TFR	D,X
+		PULS	A
+		JMP	PUTSCR
+
+* Peter spawn of the current map (peter.asm Spawn, SpawnX / SpawnY)
+SPAWNLV		LDB	MAPLV
+		LDX	#SPAWNX
+		ABX
+		LDA	,X
+		STA	W_POSX,U
+		LDX	#SPAWNY
+		LDB	MAPLV
+		ABX
+		LDA	,X
+		STA	W_POSY,U
+		RTS
+
+* score / best at the start of a game
+SCORERESET	LDD	#0
+		STD	SCORE
+		STD	SCORE+2
+		RTS
+
+BESTINIT	LDA	#$00
+		STA	BEST
+		LDA	#$80
+		STA	BEST+1
+		LDA	#$02
+		STA	BEST+2
+		CLR	BEST+3
+		RTS
+
+* everything a level needs (the score, lives and pepper are kept); DRAWMAP and the frame reset follow
+LEVELSETUP	LDA	MAPLV
+		JSR	LOADLEVEL
+		JSR	BUILDMAP
+		JSR	BU_SETUP	; SMAP = LMAP + burgers + score
+		JSR	SETUPLEVEL	; walkers reset + enemies of LevelID
+		JSR	SPAWN
+		JSR	DRAWLIVES
+		JMP	LEVELHUD
+
+* Game.NextLevel
+NEXTLEVEL	PSHS	CC
+		ORCC	#$50
+		INC	CURLVL
+		LDA	MAPLV
+		INCA
+		CMPA	#6
+		BLO	NL_M
+		CLRA
+NL_M		STA	MAPLV
+		LDA	#BASECLIMB	; ENEMY.NextLevel (the original adds without CLC for the climb speed: not replicated)
+		ADDA	CURLVL
+		STA	CLIMBSPD
+		LDA	#BASEWALK
+		ADDA	CURLVL
+		STA	WALKSPD
+		LDA	LEVELID
+		INCA
+		CMPA	#12
+		BLO	NL_L
+		LDA	#6
+NL_L		STA	LEVELID
+		JSR	SETLVVARS
+		LDA	SPDTIME
+		SUBA	#5
+		STA	SPDTIME
+		STA	SPDTIMER
+		JSR	LEVELSETUP
+		INC	PEPREM		; PETER.IncreasePepper
+		LDA	PEPREM
+		CMPA	#100
+		BLO	NL_P
+		LDA	#99
+		STA	PEPREM
+NL_P		JSR	DRAWPEPPER
+		JSR	DRAWMAP
+		CLR	FRAMEDIV
+		JSR	CLRSREC
+		JSR	CLRDIRTY
+		CLR	ROT
+		PULS	CC,PC
+
+* Peter.SetWin / SwitchFrame / HandleWin
+WINFR		FCB	17,31
+SETWIN		LDA	#15
+		STA	FLAILC
+		LDA	#1
+		STA	ARMSUP
+		JSR	SWITCHFRAME
+		LDA	#MS_WIN
+		JMP	MUSPLAY
+SWITCHFRAME	LDA	ARMSUP
+		EORA	#1
+		STA	ARMSUP
+		TFR	A,B
+		LDX	#WINFR
+		ABX
+		LDA	,X
+		STA	PETER+W_FRAME
+		LDA	#13
+		STA	WINTMR
+		RTS
+HANDLEWIN	LDA	WINTMR
+		BEQ	HW_R
+		DEC	WINTMR
+		RTS
+HW_R		DEC	FLAILC
+		BPL	HW_N
+		LDA	#1
+		STA	MUSPEND
+		JMP	NEXTLEVEL
+HW_N		JMP	SWITCHFRAME
+*---------------------------------------------------------------- game over / extra life (M6)
+* GAME OVER screen (screens/game_over.asm): clear the screen, "GAME OVER" letter by letter (10 ticks each),
+* 60 ticks after the last one.  The C64 then asks for a name / shows the hi-score table: not ported, a new game starts.
+GAMEOVER	LDA	#MS_GAMEOVER
+		JSR	MUSPLAYB
+		JSR	GOCLS
+		CLR	GOI
+		LDA	#10
+		JSR	GOWAIT
+GO_L		LDB	GOI
+		LDX	#GOTEXT
+		LDA	B,X
+		BMI	GO_N		; space
+		JSR	GOPUT
+GO_N		INC	GOI
+		LDA	#10
+		LDB	GOI
+		CMPB	#9
+		BLO	GO_W
+		LDA	#60
+GO_W		JSR	GOWAIT
+		LDB	GOI
+		CMPB	#9
+		BLO	GO_L
+		RTS
+
+GOWAIT		PSHS	A
+GW_L		JSR	WAITVBL
+		JSR	SNDTICK
+		DEC	,S
+		BNE	GW_L
+		PULS	A,PC
+
+GOCLS		JSR	SELBANK_A
+		BSR	GOFILL
+		JSR	SELBANK_B
+GOFILL		LDX	#0
+		LDD	#0
+GF_L		STD	,X++
+		CMPX	#8000
+		BNE	GF_L
+		RTS
+
+* A = glyph 0..6, GOI = position: 2 cells per letter from column 11, text row 12
+GOPUT		LDB	#32
+		MUL
+		ADDD	#GOGLYPH
+		TFR	D,U
+		LDB	GOI
+		ASLB
+		CLRA
+		ADDD	#96*40+11
+		TFR	D,Y
+		JSR	SELBANK_A
+		TFR	Y,X
+		LDB	#8
+GP_A		LDA	,U
+		STA	,X
+		LDA	2,U
+		STA	1,X
+		LEAU	4,U
+		LEAX	40,X
+		DECB
+		BNE	GP_A
+		LEAU	-32,U
+		JSR	SELBANK_B
+		TFR	Y,X
+		LDB	#8
+GP_B		LDA	1,U
+		STA	,X
+		LDA	3,U
+		STA	1,X
+		LEAU	4,U
+		LEAX	40,X
+		DECB
+		BNE	GP_B
+		RTS
+
+* extra life: the ten-thousands digit went up by exactly 1 and is now even (every 20,000 points)
+EXTRACHK	LDA	SCOLD
+		ADDA	#1
+		DAA
+		CMPA	SCORE+2
+		BNE	EX_X
+		LDA	SCORE+2
+		ANDA	#1
+		BNE	EX_X
+		LDA	LIVES
+		CMPA	#99
+		BHS	EX_X
+		PSHS	U,Y,X,D
+		LDA	PUTX
+		LDB	PUTY
+		PSHS	D
+		INC	LIVES
+		LDA	#SFX_EXTRA
+		JSR	SNDPLAY
+		JSR	DRAWLIVES
+		PULS	D
+		STA	PUTX
+		STB	PUTY
+		PULS	D,X,Y,U
+EX_X		RTS
+
+* HUD: lives as hat/face pairs, 7 per block at (30+k, 20/21), a second block at rows 22/23 (up to 14)
+DRAWLIVES	CLR	LVK
+DLV_L		LDA	LVK
+		LDB	#20
+		CMPA	#7
+		BLO	DLV_Q
+		SUBA	#7
+		LDB	#22
+DLV_Q		STA	LVC
+		STB	LVR
+		LDA	LVR
+		LDB	#40
+		MUL
+		ADDD	#30
+		ADDB	LVC
+		ADCA	#0
+		STD	LVOFF
+		LDA	#30
+		ADDA	LVC
+		STA	PUTX
+		LDA	LVR
+		STA	PUTY
+		LDX	#LMAP
+		LDD	LVOFF
+		LEAX	D,X
+		LDA	,X		; original hat-row char
+		LDB	40,X
+		STB	LVF		; original face-row char
+		LDB	LVK
+		CMPB	LIVES
+		BHS	DLV_H
+		LDA	#255		; CHAR_HAT
+DLV_H		PSHS	A
+		LDX	#SMAP
+		LDD	LVOFF
+		LEAX	D,X
+		PULS	A
+		JSR	PUTSCR
+		INC	PUTY
+		LDA	LVF
+		LDB	LVK
+		CMPB	LIVES
+		BHS	DLV_F
+		LDA	#25		; CHAR_FACE
+DLV_F		PSHS	A
+		LDX	#SMAP
+		LDD	LVOFF
+		LEAX	D,X
+		LEAX	40,X
+		PULS	A
+		JSR	PUTSCR
+		INC	LVK
+		LDA	LVK
+		CMPA	#14
+		LBLO	DLV_L
+		RTS
+* GAME OVER glyphs (tools/make_gameover.py): G A M E O V R, 8 rows x 4 bytes (two pixels per byte, pen 1)
+GOGLYPH
+	FCB	$00,$11,$11,$10
+	FCB	$01,$10,$00,$00
+	FCB	$11,$00,$00,$00
+	FCB	$11,$00,$11,$10
+	FCB	$11,$00,$01,$10
+	FCB	$01,$10,$01,$10
+	FCB	$00,$11,$11,$10
+	FCB	$00,$00,$00,$00
+	FCB	$00,$11,$10,$00
+	FCB	$01,$10,$11,$00
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$11,$11,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$00,$00,$00,$00
+	FCB	$11,$00,$01,$10
+	FCB	$11,$10,$11,$10
+	FCB	$11,$11,$11,$10
+	FCB	$11,$11,$11,$10
+	FCB	$11,$01,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$00,$00,$00,$00
+	FCB	$01,$11,$11,$10
+	FCB	$01,$10,$00,$00
+	FCB	$01,$10,$00,$00
+	FCB	$01,$11,$11,$00
+	FCB	$01,$10,$00,$00
+	FCB	$01,$10,$00,$00
+	FCB	$01,$11,$11,$10
+	FCB	$00,$00,$00,$00
+	FCB	$01,$11,$11,$00
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$01,$11,$11,$00
+	FCB	$00,$00,$00,$00
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$10,$11,$10
+	FCB	$01,$11,$11,$00
+	FCB	$00,$11,$10,$00
+	FCB	$00,$01,$00,$00
+	FCB	$00,$00,$00,$00
+	FCB	$11,$11,$11,$00
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$01,$10
+	FCB	$11,$00,$11,$10
+	FCB	$11,$11,$10,$00
+	FCB	$11,$01,$11,$00
+	FCB	$11,$00,$11,$10
+	FCB	$00,$00,$00,$00
+GOTEXT	FCB	0,1,2,3,255,4,5,3,6	; GAME OVER (255 = space)
+* generated by tools/make_levels.py
+LVBLK	EQU	4437
+* level -> data bank and offset of its block in the window ($6000 + offset)
+LEVTAB
+	FCB	3
+	FDB	$6000+0
+	FCB	3
+	FDB	$6000+4437
+	FCB	3
+	FDB	$6000+8874
+	FCB	2
+	FDB	$6000+0
+	FCB	2
+	FDB	$6000+4437
+	FCB	2
+	FDB	$6000+8874
+LVDEF	EQU	*
+
+*---------------------------------------------------------------- hardware
+* bank select (bit0 of $A7C0, shadow in SYS_A: always rewrite the whole value) [V]
+SELBANK_A	LDA	SYS_A
+		ORA	#1
+		STA	SYS_A
+		STA	SYSA_REG
+		RTS
+SELBANK_B	LDA	SYS_A
+		ANDA	#$FE
+		STA	SYS_A
+		STA	SYSA_REG
+		RTS
+
+* video mode, palette, clear both banks.  Skip it if your init_hardware does it.
+* (hardware registers are written with LDA/STA only, never CLR/INC)
+VIDEOINIT	LDA	#$7B
+		STA	GA_MODE
+		LDA	#0
+		STA	PAL_IDX
+		LDX	#PALETTE
+		LDB	#32
+VI_PAL		LDA	,X+
+		STA	PAL_DATA
+		DECB
+		BNE	VI_PAL
+		LDA	#SYSA_INIT
+		STA	SYS_A
+		JSR	SELBANK_A
+		BSR	CLRBANK
+		JSR	SELBANK_B
+CLRBANK		LDX	#VRAM
+		LDD	#0
+CB_L		STD	,X++
+		CMPX	#8000
+		BNE	CB_L
+		RTS
+
+* PIA joystick: make PRA/PRB the data registers (CR bit 2 = 1).  [DA VERIFICARE]
+* your init_hardware probably does this already.
+JOYINIT		LDA	PIA_CRA
+		ORA	#4
+		STA	PIA_CRA
+		LDA	PIA_CRB
+		ORA	#4
+		STA	PIA_CRB
+		RTS
+
+* P1: directions PRA bit0 up,1 down,2 left,3 right (active low) [V];
+* fire P1 = PRB bit 6 (active low) [V]
+READJOY		LDA	PIA_PRA
+		COMA
+		ANDA	#$0F		; JU=1 JD=2 JL=4 JR=8 match the PIA bits
+		LDB	PIA_PRB
+		BITB	#$40
+		BNE	RJ_X
+		ORA	#JF
+RJ_X		STA	JOY
+		RTS
+
+* 50 Hz hook on the IRQ task vector at $2061 [V: from the user]
+INSTALLIRQ 	PSHS	CC
+		ORCC	#$50
+		LDX	IRQVEC
+		CMPX	#IRQHOOK
+		BEQ	II_X		; already installed (new game)
+		STX	OLDIRQ
+		LDX	#IRQHOOK
+		STX	IRQVEC
+II_X		PULS	CC
+		RTS
+
+* spurious-IRQ filter from the PIA flags [V]: if CRA|CRB bit7/6 are set, read
+* PRA/PRB, count it and RTI without ticking or calling the monitor.
+* Forced extended (>) because IRQHOOK runs with whatever DP the monitor ROM set.
+IRQHOOK		PSHS	CC,A
+		LDA	>PIA_CRA
+		ORA	>PIA_CRB
+		ANDA	#$C0
+		BEQ	IH_NORM
+		LDA	>PIA_PRA
+		LDA	>PIA_PRB
+		INC	>SPUR
+		PULS	CC,A
+		RTI
+IH_NORM		INC	>TICK
+		PULS	CC,A
+		JMP	[>OLDIRQ]
+
+* wait for the vertical blank flag (bit 7 of $A7E7): leave the high phase, then
+* wait for the next rising edge
+WAITVBL		LDA	TICK
+		SUBA	TICKSEEN
+		CMPA	#2
+		BHS	WV_GO
+WV_L		LDA	PIA_VBL
+		BITA	#$80
+		BNE	WV_L
+WV_O		LDA	PIA_VBL		;$A7E7
+		BITA	#$80
+		BEQ	WV_O
+WV_GO		LDA	TICK
+		STA	TICKSEEN
+		RTS
+
+*---------------------------------------------------------------- level setup
+* LMAP from MAP0 (20x13 tiles of 2x2 chars)
+BUILDMAP	PSHS	U
+		LDX	#MAP0
+		LDY	#LMAP
+		LDA	#13
+		STA	TYC
+BM_ROW		LDA	#20
+		STA	TXC
+		PSHS	Y
+BM_COL		LDA	,X+
+		LDB	#4
+		MUL
+		ADDD	#TILES
+		TFR	D,U
+		LDA	,U
+		STA	,Y
+		LDA	1,U
+		STA	1,Y
+		LDA	2,U
+		STA	40,Y
+		LDA	3,U
+		STA	41,Y
+		LEAY	2,Y
+		DEC	TXC
+		BNE	BM_COL
+		PULS	Y
+		LEAY	80,Y
+		DEC	TYC
+		BNE	BM_ROW
+		PULS	U,PC
+
+* draw LMAP into video RAM: one pass per bank (2 bank switches in total)
+DRAWMAP		CLR	CX0
+		CLR	CY0
+		LDA	#40
+		STA	NC
+		LDA	#25
+		STA	NR
+		CLR	HALF
+		JSR	SELBANK_A
+		JSR	CELLPASS
+		LDA	#1
+		STA	HALF
+		JSR	SELBANK_B
+		JMP	CELLPASS
+
+* Peter spawn, level 0 (peter.asm Spawn)
+SPAWN		JSR	PEPCLEAR
+		LDU	#PETER
+		JSR	SPAWNLV
+		LDA	#128
+		STA	W_POSXF,U
+		STA	W_POSYF,U
+		LDA	#1
+		STA	LASTDIR
+		LDA	#255
+		STA	W_DEAD,U
+		CLR	DIDJOIN
+		CLR	W_DELAY,U
+		CLR	W_JERK,U
+		CLR	W_ONFLOOR,U
+		CLR	W_OVLAD,U
+		CLR	W_LADBELOW,U
+		CLR	PET_COLX
+		CLR	PET_COLY
+		JMP	SETIDLE
+
+*---------------------------------------------------------------- walkers
+* CALCOFFS: U = walker (walker.asm CalculateOffsets, Peter path)
+CALCOFFS	LDA	W_POSX,U
+		DECA
+		ANDA	#7
+		STA	W_OFFX,U
+		LDA	W_POSX,U
+		SUBA	#24
+		LSRA
+		LSRA
+		LSRA
+		STA	W_CHARX,U
+		LDA	W_POSY,U
+		ADDA	#2
+		TFR	A,B
+		ANDB	#7
+		STB	W_OFFY,U
+		LSRA
+		LSRA
+		LSRA
+		SUBA	#4
+		STA	W_CHARY,U
+		RTS
+
+
+* CHECKCOLL: walker_collisions.asm CheckCollisions (Peter path)
+* X = &LMAP[(CharY-1)*40 + CharX]
+CHECKCOLL	LDB	W_CHARY,U
+		DECB
+		BPL	CK_OK
+		CLRB
+CK_OK		ASLB
+		LDX	#ROWLMAP
+		LDD	B,X
+		ADDB	W_CHARX,U
+		ADCA	#0
+		TFR	D,X
+* --- blocked left
+		CLR	W_BLKL,U
+		LDA	W_POSX,U
+		CMPA	#32
+		BHS	CL_NE
+		INC	W_BLKL,U
+		BRA	CL_DONE
+CL_NE		LDA	,X
+		BNE	CL_DONE
+		LDA	W_OFFX,U
+		CMPA	#2
+		BLO	CL_DONE
+		INC	W_BLKL,U
+CL_DONE
+* --- blocked right
+		CLR	W_BLKR,U
+		LDA	W_POSX,U
+		CMPA	#223
+		BLO	CR_NE
+		INC	W_BLKR,U
+		BRA	CR_DONE
+CR_NE		LDA	3,X
+		BNE	CR_DONE
+		LDA	W_OFFX,U
+		CMPA	#6
+		BLO	CR_DONE
+		INC	W_BLKR,U
+CR_DONE
+* --- on floor
+		CLR	W_ONFLOOR,U
+		LDA	W_OFFY,U
+		CMPA	#6
+		BHS	FL_DONE
+		LDY	#CHARFLAGS
+		CLRA
+		LDB	1,X
+		LDA	D,Y
+		ANDA	#$10
+		BEQ	FL_DONE
+		INC	W_ONFLOOR,U
+FL_DONE
+* --- over ladder (BMARK bit 1 = left ladder, bit 2 = right ladder)
+		CLR	W_OVLAD,U
+		LDY	#BMARK+128
+		LDB	1,X
+		LDA	B,Y
+		BITA	#$06
+		BEQ	LD_DONE
+		BITA	#$02
+		BEQ	LD_R
+		CLR	W_LADSIDE,U
+		LDA	W_OFFX,U
+		CMPA	#2
+		BLO	LD_DONE
+		INC	W_OVLAD,U
+		BRA	LD_DONE
+LD_R		LDA	#1
+		STA	W_LADSIDE,U
+		LDA	W_OFFX,U
+		CMPA	#3
+		BHS	LD_DONE
+		INC	W_OVLAD,U
+LD_DONE
+* --- ladder below
+		CLR	W_LADBELOW,U
+		LDB	41,X
+		LDA	B,Y
+		BITA	#$06
+		BEQ	LB_DONE
+		BITA	#$02
+		BEQ	LB_R
+		CLR	W_LADSIDE,U
+		LDA	W_OFFX,U
+		CMPA	#4
+		BLO	LB_DONE
+		INC	W_LADBELOW,U
+		BRA	LB_DONE
+LB_R		LDA	#1
+		STA	W_LADSIDE,U
+		LDA	W_OFFX,U
+		CMPA	#3
+		BHS	LB_DONE
+		INC	W_LADBELOW,U
+LB_DONE		RTS
+
+* snap to floor line (walker.asm AttachToFloor, Peter path)
+ATTACHFLOOR	CMPU	#PETER
+		BEQ	ATTACHFLOOR2
+		LDA	W_ESTATE,U
+		BNE	ATTACHFLOOR2
+		RTS
+ATTACHFLOOR2	LDA	W_OFFY,U
+		CMPA	#3
+		BHS	AF_UP
+		LDB	#2
+		SUBB	W_OFFY,U
+		ADDB	W_POSY,U
+		STB	W_POSY,U
+		RTS
+AF_UP		SUBA	#2
+		NEGA
+		ADDA	W_POSY,U
+		STA	W_POSY,U
+		RTS
+
+* centre on ladder (walker.asm AttachToLadder)
+ATTACHLADDER	LDA	W_OFFX,U
+		CMPA	#6
+		BEQ	AL_RTS
+		CMPA	#0
+		BEQ	AL_LEFT
+		CMPA	#4
+		BEQ	AL_RIGHT
+		CMPA	#2
+		BNE	AL_RTS
+		LDA	W_LADSIDE,U
+		BNE	AL_LEFT2
+		LDA	W_POSX,U
+		ADDA	#4
+		STA	W_POSX,U
+		RTS
+AL_LEFT2	LDA	W_POSX,U
+		SUBA	#4
+		STA	W_POSX,U
+		RTS
+AL_RIGHT	LDA	W_POSX,U	; OffsetX=4 -> +2
+		ADDA	#2
+		STA	W_POSX,U
+		RTS
+AL_LEFT		LDA	W_POSX,U	; OffsetX=0 -> -2
+		SUBA	#2
+		STA	W_POSX,U
+AL_RTS		RTS
+
+* walker_move.asm -------------------------------------------------------
+MOVE		LDA	W_DELAY,U
+		BEQ	MV_CAN
+		DEC	W_DELAY,U
+		RTS
+MV_CAN		LDB	W_STATE,U
+		CMPB	#ST_CLIMBDOWN
+		BHI	MV_RTS
+		ASLB
+		LDX	#MVTAB
+		JMP	[B,X]
+MV_RTS		RTS
+MVTAB		FDB	MV_RTS
+		FDB	MOVELEFT
+		FDB	MOVERIGHT
+		FDB	MV_RTS
+		FDB	CLIMBUP
+		FDB	CLIMBDOWN
+
+MOVELEFT	LDA	W_POSXF,U
+		SUBA	W_SPEED,U
+		STA	W_POSXF,U
+		BCC	ML_NO
+		DEC	W_POSX,U
+		DEC	W_POSX,U
+		JSR	ATTACHFLOOR
+		JMP	NEXTFRAME
+ML_NO		RTS
+
+MOVERIGHT	LDA	W_POSXF,U
+		ADDA	W_SPEED,U
+		STA	W_POSXF,U
+		BCC	MR_NO
+		INC	W_POSX,U
+		INC	W_POSX,U
+		JSR	ATTACHFLOOR
+		JMP	NEXTFRAME
+MR_NO		RTS
+
+CLIMBDOWN	LDA	W_POSYF,U
+		ADDA	W_SPEED,U
+		STA	W_POSYF,U
+		BCC	CD_NO
+		INC	W_POSY,U
+		INC	W_POSY,U
+		INC	W_POSY,U
+		JMP	NEXTFRAME
+CD_NO		LDA	W_JERK,U
+		BEQ	CD_RTS
+		DEC	W_POSY,U
+		DEC	W_JERK,U
+CD_RTS		RTS
+
+CLIMBUP		LDA	W_POSYF,U
+		SUBA	W_SPEED,U
+		STA	W_POSYF,U
+		BCC	CU_NO
+		DEC	W_POSY,U
+		DEC	W_POSY,U
+		DEC	W_POSY,U
+		JMP	NEXTFRAME
+CU_NO		LDA	W_JERK,U
+		BEQ	CU_RTS
+		INC	W_POSY,U
+		DEC	W_JERK,U
+CU_RTS		RTS
+
+* walker.asm NextFrame (Peter path)
+NEXTFRAME	CMPU	#PETER
+		BEQ	NF_PET
+		JSR	CALCOFFS
+		JSR	CHECKCOLL
+		JSR	CHECKLOST
+		JSR	CHECKBURGER
+		LDA	#1
+		STA	W_OFFNEXT,U
+NF_PET		LDA	#1
+		STA	W_JERK,U
+		LDA	W_FMODE,U
+		CMPA	#FM_PINGDOWN
+		BLO	NF_INC
+		DEC	W_FRAME,U
+		LDA	W_FRAME,U
+		CMPA	W_START,U
+		BHS	NF_EXIT
+		LDA	#FM_PINGUP
+		STA	W_FMODE,U
+		LDA	W_START,U
+		INCA
+		STA	W_FRAME,U
+		RTS
+NF_INC		INC	W_FRAME,U
+		LDA	W_FRAME,U
+		CMPA	W_END,U
+		BLS	NF_EXIT
+		LDA	W_FMODE,U
+		BEQ	NF_BACK0
+		LDA	#FM_PINGDOWN
+		STA	W_FMODE,U
+		DEC	W_FRAME,U
+		DEC	W_FRAME,U
+		RTS
+NF_BACK0	LDA	W_START,U
+		STA	W_FRAME,U
+NF_EXIT		RTS
+
+*---------------------------------------------------------------- Peter states
+RESETFRAC
+FREEZE		LDA	#128
+		STA	W_POSYF,U
+		STA	W_POSXF,U
+		RTS
+
+SETIDLE		LDA	#ST_IDLE
+		STA	W_STATE,U
+		LDA	#FR_IDLE
+		STA	W_START,U
+		STA	W_END,U
+		STA	W_FRAME,U
+		LDA	#FM_NORMAL
+		STA	W_FMODE,U
+		RTS
+
+SETWALKLEFT	CLR	W_JERK,U
+		LDA	W_ONFLOOR,U
+		BEQ	SWL_X
+		LDA	W_STATE,U
+		CMPA	#ST_WALKL
+		BEQ	SWL_X
+		LDA	#ST_WALKL
+		STA	W_STATE,U
+		JSR	RESETFRAC
+		LDA	#FR_WALKL
+		STA	W_START,U
+		STA	W_FRAME,U
+		ADDA	#2
+		STA	W_END,U
+		LDA	#FM_PINGUP
+		STA	W_FMODE,U
+		LDA	#WALK_SPEED
+		STA	W_SPEED,U
+		JSR	ATTACHFLOOR
+SWL_X		RTS
+
+SETWALKRIGHT	CLR	W_JERK,U
+		LDA	W_ONFLOOR,U
+		BEQ	SWR_X
+		LDA	W_STATE,U
+		CMPA	#ST_WALKR
+		BEQ	SWR_X
+		JSR	RESETFRAC
+		LDA	#ST_WALKR
+		STA	W_STATE,U
+		LDA	#FR_WALKR
+		STA	W_START,U
+		STA	W_FRAME,U
+		ADDA	#2
+		STA	W_END,U
+		LDA	#FM_PINGUP
+		STA	W_FMODE,U
+		LDA	#WALK_SPEED
+		STA	W_SPEED,U
+		JSR	ATTACHFLOOR
+SWR_X		RTS
+
+SETCLIMBIDLE	CLR	W_JERK,U
+		LDA	W_STATE,U
+		CMPA	#ST_CLIMBIDLE
+		BEQ	SCI_X
+		LDA	#ST_CLIMBIDLE
+		STA	W_STATE,U
+		LDA	#FM_NORMAL
+		STA	W_FMODE,U
+SCI_X		RTS
+
+SETCLIMBIDLEUP	JSR	SETCLIMBIDLE
+		LDA	#FR_CLIMBUP_IDLE
+		STA	W_START,U
+		STA	W_END,U
+		STA	W_FRAME,U
+		RTS
+
+SETCLIMBIDLEDOWN JSR	SETCLIMBIDLE
+		LDA	#FR_CLIMBDOWN_IDLE
+		STA	W_START,U
+		STA	W_END,U
+		STA	W_FRAME,U
+		RTS
+
+SETCLIMBUP	LDA	W_STATE,U
+		CMPA	#ST_CLIMBUP
+		BEQ	SCU_X
+		CLR	W_JERK,U
+		LDA	#2
+		STA	LASTDIR
+		JSR	RESETFRAC
+		LDA	#ST_CLIMBUP
+		STA	W_STATE,U
+		LDA	#FR_CLIMBUP
+		STA	W_START,U
+		STA	W_FRAME,U
+		INCA
+		STA	W_END,U
+		LDA	#FM_NORMAL
+		STA	W_FMODE,U
+		LDA	#CLIMB_SPEED
+		STA	W_SPEED,U
+		INC	DIDJOIN
+		JSR	ATTACHLADDER
+SCU_X		RTS
+
+SETCLIMBDOWN	LDA	W_STATE,U
+		CMPA	#ST_CLIMBDOWN
+		BEQ	SCD_X
+		CLR	W_JERK,U
+		JSR	RESETFRAC
+		LDA	#ST_CLIMBDOWN
+		STA	W_STATE,U
+		LDA	#3
+		STA	LASTDIR
+		LDA	#FR_CLIMBDOWN
+		STA	W_START,U
+		STA	W_FRAME,U
+		INCA
+		STA	W_END,U
+		INC	DIDJOIN
+		LDA	#FM_NORMAL
+		STA	W_FMODE,U
+		LDA	#CLIMB_SPEED
+		STA	W_SPEED,U
+		JSR	ATTACHLADDER
+SCD_X		RTS
+
+*---------------------------------------------------------------- Peter control
+CONTROL		LDB	W_STATE,U
+		CMPB	#ST_THROW
+		BHI	CT_7
+		ASLB
+		LDX	#CTRLTAB
+		JMP	[B,X]
+CT_7		RTS
+CTRLTAB		FDB	HANDLEIDLE
+		FDB	HANDLEWALKLEFT
+		FDB	HANDLEWALKRIGHT
+		FDB	HANDLECLIMBIDLE
+		FDB	HANDLECLIMBUP
+		FDB	HANDLECLIMBDOWN
+		FDB	HANDLETHROW
+
+HANDLECLIMBIDLE	JSR	ATTACHLADDER
+		LDA	JOY
+		BITA	#JU
+		BEQ	HCI_NOTUP
+		LDA	#3
+		STA	LASTDIR
+		JSR	SETCLIMBUP
+		JMP	HANDLECLIMBUP
+HCI_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HCI_NOTDOWN
+		LDA	#3
+		STA	LASTDIR
+		JSR	SETCLIMBDOWN
+		JMP	HANDLECLIMBDOWN
+HCI_NOTDOWN	LDA	W_FRAME,U
+		CMPA	#FR_CLIMBUP_IDLE
+		BEQ	HCI_UP
+		JMP	HANDLECLIMBDOWN
+HCI_UP		JMP	HANDLECLIMBUP
+
+HANDLECLIMBUP	JSR	ATTACHLADDER
+		LDA	JOY
+		BITA	#JL
+		BEQ	HCU_NOTL
+		CLR	LASTDIR
+		LDA	W_ONFLOOR,U
+		BEQ	HCU_FREEZE
+		JSR	SETWALKLEFT
+		JMP	HANDLEWALKLEFT
+HCU_FREEZE	JMP	FREEZE
+HCU_NOTL	LDA	JOY
+		BITA	#JR
+		BEQ	HCU_CHKUP
+		LDA	#1
+		STA	LASTDIR
+		LDA	W_ONFLOOR,U
+		BEQ	HCU_FREEZE
+		JSR	SETWALKRIGHT
+		JMP	HANDLEWALKRIGHT
+HCU_CHKUP	LDA	JOY
+		BITA	#JU
+		BEQ	HCU_NOTUP
+		LDA	W_OVLAD,U
+		BNE	HCU_X
+		LDA	#2
+		STA	LASTDIR
+		LDA	W_OFFY,U
+		CMPA	#3
+		BHS	HCU_X
+		JMP	FREEZE
+HCU_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HCU_NOTDOWN
+		LDA	#3
+		STA	LASTDIR
+		JMP	SETCLIMBDOWN
+HCU_NOTDOWN	JSR	SETCLIMBIDLEUP
+HCU_X		RTS
+
+HANDLECLIMBDOWN	JSR	ATTACHLADDER
+		LDA	JOY
+		BITA	#JL
+		BEQ	HCD_NOTL
+		CLR	LASTDIR
+		LDA	W_ONFLOOR,U
+		BEQ	HCD_FREEZE
+		JSR	SETWALKLEFT
+		JMP	HANDLEWALKLEFT
+HCD_FREEZE	JMP	FREEZE
+HCD_NOTL	LDA	JOY
+		BITA	#JR
+		BEQ	HCD_CHKUP
+		LDA	#1
+		STA	LASTDIR
+		LDA	W_ONFLOOR,U
+		BEQ	HCD_FREEZE
+		JSR	SETWALKRIGHT
+		JMP	HANDLEWALKRIGHT
+HCD_CHKUP	LDA	JOY
+		BITA	#JU
+		BEQ	HCD_NOTUP
+		LDA	#2
+		STA	LASTDIR
+		JMP	SETCLIMBUP
+HCD_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HCD_NOTDOWN
+		LDA	#3
+		STA	LASTDIR
+		JSR	SETCLIMBDOWN
+		LDA	W_LADBELOW,U
+		BNE	HCD_X
+		LDA	W_OFFY,U
+		CMPA	#2
+		BLO	HCD_X
+		JMP	FREEZE
+HCD_NOTDOWN	JSR	SETCLIMBIDLEDOWN
+HCD_X		RTS
+
+HANDLEWALKRIGHT	LDA	JOY
+		BITA	#JU
+		BEQ	HWR_NOTUP
+		LDA	#2
+		STA	LASTDIR
+		LDA	W_OVLAD,U
+		BEQ	HWR_FREEZE
+		JMP	SETCLIMBUP
+HWR_FREEZE	JMP	FREEZE
+HWR_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HWR_CHKL
+		LDA	#3
+		STA	LASTDIR
+		LDA	W_LADBELOW,U
+		BEQ	HWR_FREEZE
+		JMP	SETCLIMBDOWN
+HWR_CHKL	LDA	JOY
+		BITA	#JL
+		BEQ	HWR_NOTL
+		CLR	LASTDIR
+		JSR	SETWALKLEFT
+		LDA	W_BLKL,U
+		BEQ	HWR_X
+		JMP	FREEZE
+HWR_NOTL	LDA	JOY
+		BITA	#JR
+		BEQ	HWR_NOTR
+		LDA	#1
+		STA	LASTDIR
+		LDA	W_BLKR,U
+		BEQ	HWR_X
+		JMP	FREEZE
+HWR_NOTR	JSR	SETIDLE
+HWR_X		RTS
+
+HANDLEWALKLEFT	LDA	JOY
+		BITA	#JU
+		BEQ	HWL_NOTUP
+		LDA	#2
+		STA	LASTDIR
+		LDA	W_OVLAD,U
+		BEQ	HWL_FREEZE
+		JMP	SETCLIMBUP
+HWL_FREEZE	JMP	FREEZE
+HWL_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HWL_CHKL
+		LDA	#3
+		STA	LASTDIR
+		LDA	W_LADBELOW,U
+		BEQ	HWL_FREEZE
+		JMP	SETCLIMBDOWN
+HWL_CHKL	LDA	JOY
+		BITA	#JL
+		BEQ	HWL_NOTL
+		CLR	LASTDIR
+		LDA	W_BLKL,U
+		BEQ	HWL_X
+		JMP	FREEZE
+HWL_NOTL	LDA	JOY
+		BITA	#JR
+		BEQ	HWL_NOTR
+		LDA	#1
+		STA	LASTDIR
+		JSR	SETWALKRIGHT
+		LDA	W_BLKR,U
+		BEQ	HWL_X
+		JMP	FREEZE
+HWL_NOTR	JSR	SETIDLE
+HWL_X		RTS
+
+HANDLEIDLE	LDA	JOY
+		BITA	#JU
+		BEQ	HI_NOTUP
+		LDA	#2
+		STA	LASTDIR
+		LDA	W_OVLAD,U
+		BEQ	HI_FREEZE
+		JMP	SETCLIMBUP
+HI_FREEZE	JMP	FREEZE
+HI_NOTUP	LDA	JOY
+		BITA	#JD
+		BEQ	HI_CHKL
+		LDA	#3
+		STA	LASTDIR
+		LDA	W_LADBELOW,U
+		BEQ	HI_FREEZE
+		JMP	SETCLIMBDOWN
+HI_CHKL		LDA	JOY
+		BITA	#JL
+		BEQ	HI_NOTL
+		CLR	LASTDIR
+		JSR	SETWALKLEFT
+		LDA	W_BLKL,U
+		BEQ	HI_X
+		JMP	FREEZE
+HI_NOTL		LDA	JOY
+		BITA	#JR
+		BEQ	HI_NOTR
+		LDA	#1
+		STA	LASTDIR
+		JSR	SETWALKRIGHT
+		LDA	W_BLKR,U
+		BEQ	HI_X
+		JMP	FREEZE
+HI_NOTR		JSR	SETIDLE
+HI_X		RTS
+
+*---------------------------------------------------------------- drawing
+* CELLPASS: redraw from LMAP the cells CX0.. (NC columns) x CY0.. (NR rows), one pixel
+* half only (HALF=0: pixels 0-1 -> bank A, HALF=1: pixels 2-3 -> bank B); the caller has
+* selected the bank.  Cell rows above/below the screen are skipped, the last one is
+* clipped to PARTN lines.  Cell (cx,cy) half = 8 bytes at VBASE + cy*320 + cx.
+CELLPASS	LDA	HALF
+		ASLA
+		ASLA
+		ASLA
+		ADDA	#CHARS4P/256
+		STA	CHB
+		LDA	CY0
+		STA	CY
+		LDA	NR
+		STA	ROWS
+CP_ROW		LDA	CY
+		BPL	CP_POS
+		INCA
+		LBEQ	CP_TOP		; row -1: only the YOFF blank lines at the top of the screen
+		LBRA	CP_NEXT		; further above the screen
+CP_POS		LDA	CY
+		CMPA	#25
+		LBHS	CP_NEXT
+		LDB	#8
+		CMPA	#FULLROWS
+		BLO	CP_FULL
+		LBHI	CP_NEXT		; below the screen
+		LDB	#PARTN
+		LBEQ	CP_NEXT
+CP_FULL		STB	NLINES
+		TFR	A,B
+		ASLB
+		LDY	#ROWSMAP
+		LDD	B,Y
+		ADDB	CX0
+		ADCA	#0
+		TFR	D,Y		; Y = SMAP + cy*40 + cx0
+		LDB	CY
+		ASLB
+		LDX	#ROWVRAM
+		LDD	B,X
+		ADDB	CX0
+		ADCA	#0
+		TFR	D,X		; X = video address of the first cell
+		LDA	CX0
+		STA	CX
+		LDA	NC
+		STA	COLS
+CP_COL		LDA	CX
+		CMPA	#40
+		LBHS	CP_NEXT		; right of the screen
+		LDB	,Y+
+		LBEQ	CP_ZCHK
+CP_DO		LDA	CHB
+		EORB	#$80
+		TFR	D,U		; U = char data of this half
+		LDA	NLINES
+		CMPA	#8
+		LBNE	CP_PART
+		LDA	,U
+		STA	,X
+		LDA	256,U
+		STA	40,X
+		LDA	512,U
+		STA	80,X
+		LDA	768,U
+		STA	120,X
+		LEAX	160,X
+		LDA	1024,U
+		STA	,X
+		LDA	1280,U
+		STA	40,X
+		LDA	1536,U
+		STA	80,X
+		LDA	1792,U
+		STA	120,X
+		LEAX	-159,X		; next cell, back to the top
+CP_ADV		INC	CX
+		DEC	COLS
+		BNE	CP_COL
+CP_NEXT		INC	CY
+		DEC	ROWS
+		LBNE	CP_ROW
+		RTS
+* row -1 = the YOFF lines above the map: they are blank (pen 0)
+CP_TOP		LDB	CX0
+		STB	CX
+		CLRA
+		ADDD	#VRAM
+		TFR	D,X
+		LDA	NC
+		STA	COLS
+CT_C		LDA	CX
+		CMPA	#40
+		LBHS	CP_NEXT
+		PSHS	X
+		LDB	#YOFF
+		CLRA
+CT_L		STA	,X
+		LEAX	VROW,X
+		DECB
+		BNE	CT_L
+		PULS	X
+		LEAX	1,X
+		INC	CX
+		DEC	COLS
+		BNE	CT_C
+		LBRA	CP_NEXT
+CP_PART		PSHS	X
+		LDA	NLINES
+		STA	TMP
+CP_PL		LDA	,U
+		STA	,X
+		LEAU	256,U
+		LEAX	VROW,X
+		DEC	TMP
+		BNE	CP_PL
+		PULS	X
+		LEAX	1,X
+		BRA	CP_ADV
+CP_ZCHK		LDA	NLINES
+		CMPA	#8
+		LBNE	CP_DO
+		CLRA
+		STA	,X
+		STA	40,X
+		STA	80,X
+		STA	120,X
+		LEAX	160,X
+		STA	,X
+		STA	40,X
+		STA	80,X
+		STA	120,X
+		LEAX	-159,X
+		INC	CX
+		DEC	COLS
+		LBNE	CP_COL
+		LBRA	CP_NEXT
+
+*---------------------------------------------------------------- sprites (M3)
+* 7 software sprites: 0-5 enemies, 6 Peter.  Each has a record of what is DRAWN (R_*): visible, box in
+* cells (CX,CY signed), x phase RX, y phase RY, box size NC x NR, frame.  A sprite whose new state differs
+* from its record gets a JOB: window = union of old and new box (<= 6 x 5 cells, else erase + draw),
+* the background of the window is composed in BUF per bank half, then EVERY visible sprite touching the
+* window is blitted (z-order: enemy 5 .. enemy 0, Peter on top; AND-mask/OR-data), and BUF is copied to video
+* RAM once (clipped to the screen).  No erased state is ever visible.
+R_VIS		EQU	0
+R_CX		EQU	1
+R_CY		EQU	2
+R_RX		EQU	3
+R_RY		EQU	4
+R_NC		EQU	5
+R_NR		EQU	6
+R_FR		EQU	7
+
+INVALCACHE	LDX	#SCACHE
+	LDA	#254
+	LDB	#4*NSPR
+IC_L	STA	,X+
+	DECB
+	BNE	IC_L
+	RTS
+
+CLRSREC	JSR	INVALCACHE
+	LDX	#SREC
+	LDD	#0
+CS_L	STD	,X++
+	CMPX	#SREC+8*NSPR
+	BLO	CS_L
+	RTS
+
+* NSREC <- new drawn state of walker U
+CALCSPR	LDB	W_POSX,U
+	CMPB	#2
+	BLO	CSP_H
+	CMPB	#230
+	BHS	CSP_H
+	CMPU	#PETER
+	BEQ	CSP_V
+	LDA	W_ESTATE,U
+	CMPA	#S_NONE
+	BEQ	CSP_H
+CSP_V	LDA	#1
+	STA	NSREC+R_VIS
+	LDX	#TAB_CX+128
+	LDA	B,X
+	STA	NSREC+R_CX
+	TFR	B,A
+	LSRA
+	ANDA	#3
+	STA	NSREC+R_RX
+	CMPA	#1
+	LDB	#4
+	SBCB	#0
+	STB	NSREC+R_NC
+	LDB	W_POSY,U
+	LDX	#TAB_CY+128
+	LDA	B,X
+	STA	NSREC+R_CY
+	SUBB	#51
+	ANDB	#7
+	STB	NSREC+R_RY
+	CMPB	#4
+	LDB	#4
+	SBCB	#0
+	STB	NSREC+R_NR
+	LDA	W_FRAME,U
+	CMPA	#54		; peppered sausage: white copies of its stun frames 54,55 -> 92,93
+	BLO	CSP_F
+	CMPA	#55
+	BHI	CSP_F
+	LDB	W_ESTATE,U
+	CMPB	#S_PEPPER
+	BEQ	CSP_W
+	CMPB	#S_STUN
+	BNE	CSP_F
+CSP_W	LDB	W_TYPE,U
+	BNE	CSP_F
+	ADDA	#38
+CSP_F	STA	NSREC+R_FR
+	RTS
+CSP_H	LDX	#NSREC
+	CLRA
+	LDB	#8
+CSH_L	STA	,X+
+	DECB
+	BNE	CSH_L
+	RTS
+
+TAB_CX
+	FCB	$0D,$0D,$0D,$0D,$0D,$0D,$0D,$0D,$0E,$0E,$0E,$0E,$0E,$0E,$0E,$0E
+	FCB	$0F,$0F,$0F,$0F,$0F,$0F,$0F,$0F,$10,$10,$10,$10,$10,$10,$10,$10
+	FCB	$11,$11,$11,$11,$11,$11,$11,$11,$12,$12,$12,$12,$12,$12,$12,$12
+	FCB	$13,$13,$13,$13,$13,$13,$13,$13,$14,$14,$14,$14,$14,$14,$14,$14
+	FCB	$15,$15,$15,$15,$15,$15,$15,$15,$16,$16,$16,$16,$16,$16,$16,$16
+	FCB	$17,$17,$17,$17,$17,$17,$17,$17,$18,$18,$18,$18,$18,$18,$18,$18
+	FCB	$19,$19,$19,$19,$19,$19,$19,$19,$1A,$1A,$1A,$1A,$1A,$1A,$1A,$1A
+	FCB	$1B,$1B,$1B,$1B,$1B,$1B,$1B,$1B,$1C,$1C,$1C,$1C,$1C,$1C,$1C,$1C
+	FCB	$FD,$FD,$FD,$FD,$FD,$FD,$FD,$FD,$FE,$FE,$FE,$FE,$FE,$FE,$FE,$FE
+	FCB	$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$02,$02,$02,$02,$02,$02,$02,$02
+	FCB	$03,$03,$03,$03,$03,$03,$03,$03,$04,$04,$04,$04,$04,$04,$04,$04
+	FCB	$05,$05,$05,$05,$05,$05,$05,$05,$06,$06,$06,$06,$06,$06,$06,$06
+	FCB	$07,$07,$07,$07,$07,$07,$07,$07,$08,$08,$08,$08,$08,$08,$08,$08
+	FCB	$09,$09,$09,$09,$09,$09,$09,$09,$0A,$0A,$0A,$0A,$0A,$0A,$0A,$0A
+	FCB	$0B,$0B,$0B,$0B,$0B,$0B,$0B,$0B,$0C,$0C,$0C,$0C,$0C,$0C,$0C,$0C
+TAB_CY
+	FCB	$09,$09,$09,$0A,$0A,$0A,$0A,$0A,$0A,$0A,$0A,$0B,$0B,$0B,$0B,$0B
+	FCB	$0B,$0B,$0B,$0C,$0C,$0C,$0C,$0C,$0C,$0C,$0C,$0D,$0D,$0D,$0D,$0D
+	FCB	$0D,$0D,$0D,$0E,$0E,$0E,$0E,$0E,$0E,$0E,$0E,$0F,$0F,$0F,$0F,$0F
+	FCB	$0F,$0F,$0F,$10,$10,$10,$10,$10,$10,$10,$10,$11,$11,$11,$11,$11
+	FCB	$11,$11,$11,$12,$12,$12,$12,$12,$12,$12,$12,$13,$13,$13,$13,$13
+	FCB	$13,$13,$13,$14,$14,$14,$14,$14,$14,$14,$14,$15,$15,$15,$15,$15
+	FCB	$15,$15,$15,$16,$16,$16,$16,$16,$16,$16,$16,$17,$17,$17,$17,$17
+	FCB	$17,$17,$17,$18,$18,$18,$18,$18,$18,$18,$18,$19,$19,$19,$19,$19
+	FCB	$F9,$F9,$F9,$FA,$FA,$FA,$FA,$FA,$FA,$FA,$FA,$FB,$FB,$FB,$FB,$FB
+	FCB	$FB,$FB,$FB,$FC,$FC,$FC,$FC,$FC,$FC,$FC,$FC,$FD,$FD,$FD,$FD,$FD
+	FCB	$FD,$FD,$FD,$FE,$FE,$FE,$FE,$FE,$FE,$FE,$FE,$FF,$FF,$FF,$FF,$FF
+	FCB	$FF,$FF,$FF,$00,$00,$00,$00,$00,$00,$00,$00,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$02,$02,$02,$02,$02,$02,$02,$02,$03,$03,$03,$03,$03
+	FCB	$03,$03,$03,$04,$04,$04,$04,$04,$04,$04,$04,$05,$05,$05,$05,$05
+	FCB	$05,$05,$05,$06,$06,$06,$06,$06,$06,$06,$06,$07,$07,$07,$07,$07
+	FCB	$07,$07,$07,$08,$08,$08,$08,$08,$08,$08,$08,$09,$09,$09,$09,$09
+
+ROWLMAP	FDB	LMAP+0,LMAP+40,LMAP+80,LMAP+120,LMAP+160,LMAP+200,LMAP+240,LMAP+280
+	FDB	LMAP+320,LMAP+360,LMAP+400,LMAP+440,LMAP+480,LMAP+520,LMAP+560,LMAP+600
+	FDB	LMAP+640,LMAP+680,LMAP+720,LMAP+760,LMAP+800,LMAP+840,LMAP+880,LMAP+920
+	FDB	LMAP+960,LMAP+1000
+ROWVRAM	FDB	VBASE+0,VBASE+320,VBASE+640,VBASE+960,VBASE+1280,VBASE+1600
+	FDB	VBASE+1920,VBASE+2240,VBASE+2560,VBASE+2880,VBASE+3200,VBASE+3520
+	FDB	VBASE+3840,VBASE+4160,VBASE+4480,VBASE+4800,VBASE+5120,VBASE+5440
+	FDB	VBASE+5760,VBASE+6080,VBASE+6400,VBASE+6720,VBASE+7040,VBASE+7360
+	FDB	VBASE+7680,VBASE+8000
+ROW40	FDB	0,40,80,120,160,200,240,280
+	FDB	320,360,400,440,480,520,560,600
+	FDB	640,680,720,760,800,840,880,920
+	FDB	960,1000
+WALKER_PTRS
+	FDB	ENEMIES+0*W_SIZE,ENEMIES+1*W_SIZE,ENEMIES+2*W_SIZE,ENEMIES+3*W_SIZE
+	FDB	ENEMIES+4*W_SIZE,ENEMIES+5*W_SIZE,ENEMIES+6*W_SIZE,ENEMIES+7*W_SIZE
+	FDB	ENEMIES+8*W_SIZE,ENEMIES+9*W_SIZE
+
+* dirty cells (burger/score changes, already in SMAP) that lie under a drawn sprite: that sprite is
+* redrawn this tick (its window covers the cell), so no cell is ever drawn over a sprite; bit 7 of CY in DIRTY
+* is set so FLUSHDIRTY skips them directly without scanning SREC again.
+MARKFORCE	LDA	DIRTYN
+	BEQ	MFC_X
+	STA	JKC
+	LDU	#DIRTY
+MFC_L	LDD	,U++
+	STD	CX
+	CLR	TMP
+	LDX	#SREC
+	LDY	#FORCE
+	LDB	#NSPR
+MFC_J	LDA	R_VIS,X
+	BEQ	MFC_N
+	LDA	CX
+	SUBA	R_CX,X
+	CMPA	R_NC,X
+	BHS	MFC_N
+	LDA	CY
+	SUBA	R_CY,X
+	CMPA	R_NR,X
+	BHS	MFC_N
+	LDA	#1
+	STA	,Y
+	STA	TMP
+MFC_N	LEAX	8,X
+	LEAY	1,Y
+	DECB
+	BNE	MFC_J
+	TST	TMP
+	BEQ	MFC_DN
+	LDA	-1,U
+	ORA	#$80
+	STA	-1,U
+MFC_DN	DEC	JKC
+	BNE	MFC_L
+MFC_X	RTS
+
+* every tick: Peter first, then the enemies starting from a rotating index; at most JOBMAX redraw jobs
+* (the logic never waits; a sprite that is not redrawn now is simply redrawn next tick from its new state)
+* JOBMAX is scaled down when DIRTYN is high (falling/cascading burgers) so every tick stays < 20 ms.
+DRAWALL	CLR	JOBN
+	LDA	#JOBLIMIT
+	LDB	DIRTYN
+	BEQ	DA_BM
+	DECA
+	CMPB	#8
+	BLO	DA_BM
+	DECA
+	CMPB	#16
+	BLO	DA_BM
+	DECA
+DA_BM	STA	JOBMAX
+	CLR	DAK
+DA_L	LDA	DAK
+	BNE	DA_E
+	LDA	#6
+	BRA	DA_I
+DA_E	CMPA	ENN1
+	BHS	DA_P
+	DECA
+	ADDA	ROT
+	CMPA	ENN
+	BLO	DA_I
+	SUBA	ENN
+	BRA	DA_I
+DA_P	ADDA	ENN6		; pepper slots 7..9 (DAK-ENN-1+7)
+DA_I	STA	SIDX
+	ASLA
+	LDX	#WALKER_PTRS
+	LDU	A,X
+	STU	WPTR
+	LDB	SIDX
+	LDX	#FORCE
+	LDA	B,X
+	STA	FORCE_CUR
+	ASLB
+	ASLB
+	LDX	#SCACHE		; unchanged walker (x, y, frame, enemy state) and nothing forced: skip it
+	LEAX	B,X
+	STX	CPTR
+	ASLB
+	LDX	#SREC
+	LEAX	B,X
+	STX	RPTR
+	LDX	CPTR
+	LDA	W_POSX,U
+	CMPA	,X
+	BNE	DA_CALC
+	LDA	W_POSY,U
+	CMPA	1,X
+	BNE	DA_CALC
+	LDA	W_FRAME,U
+	CMPA	2,X
+	BNE	DA_CALC
+	LDA	W_ESTATE,U
+	CMPA	3,X
+	BNE	DA_CALC
+	TST	FORCE_CUR
+	BEQ	DA_N
+	JSR	CALCSPR		; forced: NSREC must be this sprite's
+	BRA	DA_NEED
+DA_CALC	JSR	CALCSPR
+	JSR	SPRCHANGED
+	BNE	DA_NEED
+	TST	FORCE_CUR
+	BEQ	DA_SAVE		; drawn state already equals the walker: remember it
+DA_NEED	LDA	JOBN
+	CMPA	JOBMAX
+	BHS	DA_N		; budget used up: it is redrawn next tick
+	INC	JOBN
+	LDA	FORCE_CUR
+	EORA	#1
+	STA	TRF		; 1 = trim allowed (not a forced redraw)
+	BEQ	DA_TRF
+	JSR	DIRTYNEW	; a dirty cell inside the NEW box (FLUSHDIRTY skips it): no trim
+	BEQ	DA_TRF
+	CLR	TRF
+DA_TRF	LDX	#FORCE
+	LDB	SIDX
+	CLR	B,X
+	LDU	WPTR
+	JSR	REDRAWSPR
+DA_SAVE	LDX	CPTR
+	LDU	WPTR
+	LDA	W_POSX,U
+	STA	,X
+	LDA	W_POSY,U
+	STA	1,X
+	LDA	W_FRAME,U
+	STA	2,X
+	LDA	W_ESTATE,U
+	STA	3,X
+DA_N	INC	DAK
+	LDA	DAK
+	CMPA	ENNT
+	LBLO	DA_L
+	LDA	ROT
+	INCA
+	CMPA	ENN
+	BLO	DA_R
+	CLRA
+DA_R	STA	ROT
+	RTS
+
+* any dirty cell inside the box of NSREC?  Z clear = yes
+DIRTYNEW	LDA	DIRTYN
+	BEQ	DNW_NO
+	STA	JKC
+	LDX	#DIRTY
+DNW_L	LDD	,X++
+	SUBA	NSREC+R_CX
+	CMPA	NSREC+R_NC
+	BHS	DNW_N
+	ANDB	#$7F
+	SUBB	NSREC+R_CY
+	CMPB	NSREC+R_NR
+	BHS	DNW_N
+	LDA	#1
+	RTS
+DNW_N	DEC	JKC
+	BNE	DNW_L
+DNW_NO	CLRA
+	RTS
+
+* Z clear = unchanged
+SPRCHANGED	LDX	RPTR
+	LDA	NSREC+R_VIS
+	BNE	SC_CMP
+	LDA	R_VIS,X
+	RTS
+SC_CMP	LDY	#NSREC
+	LDB	#8
+SC_L	LDA	,Y+
+	CMPA	,X+
+	BNE	SC_CH
+	DECB
+	BNE	SC_L
+	CLRA
+	RTS
+SC_CH	LDA	#1
+	RTS
+
+* copy NSREC into the record
+SETREC	LDX	RPTR
+	LDY	#NSREC
+	LDB	#8
+SR_L	LDA	,Y+
+	STA	,X+
+	DECB
+	BNE	SR_L
+	RTS
+
+* window <- box of a record (X) / of NSREC
+BOXREC	LDA	R_CX,X
+	STA	WX0
+	LDA	R_CY,X
+	STA	WY0
+	LDA	R_NC,X
+	STA	WNC
+	LDA	R_NR,X
+	STA	WNR
+	RTS
+
+* trim window lines (relative to WY0*8): TLO..THI (exclusive).  TRF=0 (forced redraw): whole cell rows.
+TRIMINIT	LDA	#255
+	STA	TLO
+	CLR	THI
+	RTS
+* record X -> extend TLO/THI by its 21 lines (needs WY0)
+TRIMREC	LDA	R_CY,X
+	SUBA	WY0
+	ASLA
+	ASLA
+	ASLA
+	ADDA	R_RY,X
+	CMPA	TLO
+	BHS	TR_1
+	STA	TLO
+TR_1	ADDA	#21
+	CMPA	THI
+	BLS	TR_2
+	STA	THI
+TR_2	RTS
+* the window is final: without trim, whole window
+TRIMDONE	TST	TRF
+	BNE	TD_X
+	CLR	TLO
+	LDA	WNR
+	ASLA
+	ASLA
+	ASLA
+	STA	THI
+TD_X	RTS
+
+REDRAWSPR	LDX	RPTR
+	LDA	R_VIS,X
+	BNE	RS_OLD
+* not drawn before: draw the new box
+	JSR	SETREC
+	LDX	#NSREC
+	JSR	BOXREC
+	JSR	TRIMINIT
+	LDX	#NSREC
+	JSR	TRIMREC
+	JSR	TRIMDONE
+	JMP	JOB
+RS_OLD	LDA	NSREC+R_VIS
+	BNE	RS_BOTH
+* disappears: window = old box
+	JSR	BOXREC
+	JSR	TRIMINIT
+	LDX	RPTR
+	JSR	TRIMREC
+	JSR	TRIMDONE
+	JSR	SETREC
+	JMP	JOB
+* union of the old (record) and the new box
+RS_BOTH	LDA	R_CX,X		; x0 = min
+	LDB	NSREC+R_CX
+	STB	WX0
+	CMPA	WX0
+	BGE	RB_X0
+	STA	WX0
+RB_X0	LDA	R_CX,X		; x1 = max(cx+nc)
+	ADDA	R_NC,X
+	LDB	NSREC+R_CX
+	ADDB	NSREC+R_NC
+	STB	WNC
+	CMPA	WNC
+	BLE	RB_X1
+	STA	WNC
+RB_X1	LDA	WNC
+	SUBA	WX0
+	STA	WNC
+	CMPA	#6
+	BHI	RB_SEP
+	LDA	R_CY,X
+	LDB	NSREC+R_CY
+	STB	WY0
+	CMPA	WY0
+	BGE	RB_Y0
+	STA	WY0
+RB_Y0	LDA	R_CY,X
+	ADDA	R_NR,X
+	LDB	NSREC+R_CY
+	ADDB	NSREC+R_NR
+	STB	WNR
+	CMPA	WNR
+	BLE	RB_Y1
+	STA	WNR
+RB_Y1	LDA	WNR
+	SUBA	WY0
+	STA	WNR
+	CMPA	#5
+	BHI	RB_SEP
+	JSR	TRIMINIT
+	LDX	RPTR
+	JSR	TRIMREC
+	LDX	#NSREC
+	JSR	TRIMREC
+	JSR	TRIMDONE
+	JSR	SETREC
+	JMP	JOB
+* too far apart: erase the old box, then draw the new one
+RB_SEP	JSR	BOXREC
+	JSR	TRIMINIT
+	LDX	RPTR
+	JSR	TRIMREC
+	JSR	TRIMDONE
+	LDX	RPTR
+	CLR	R_VIS,X
+	JSR	JOB
+	LDX	RPTR
+	JSR	SETREC
+	LDX	#NSREC
+	JSR	BOXREC
+	JSR	TRIMINIT
+	LDX	#NSREC
+	JSR	TRIMREC
+	JSR	TRIMDONE
+	JMP	JOB
+
+
+* JOB: window WX0/WY0 (signed cells), WNC x WNR
+JOB	CLR	LCLIP
+	CLR	XST
+	LDA	WX0
+	BPL	J_XP
+	NEGA
+	STA	LCLIP
+	CMPA	WNC
+	BLO	J_XU
+	RTS			; entirely left of the screen
+J_XP	STA	XST		; first visible cell column
+J_XU	LDA	WNC
+	SUBA	LCLIP
+	STA	UNC		; visible columns of the window
+* ---- list of the sprites that touch the window (z-order)
+	CLR	JN
+	LDX	#JLIST
+	STX	JLP
+	CLR	JKI
+J_K	LDB	JKI
+	LDX	#JORDER8
+	LDB	B,X
+	LDX	#SREC
+	ABX			; X = record
+	LDA	R_VIS,X
+	LBEQ	J_KN
+	LDA	R_CX,X		; cx < WX0+WNC ?
+	STA	TMP
+	LDA	WX0
+	ADDA	WNC
+	CMPA	TMP
+	LBLE	J_KN
+	LDA	R_CX,X		; cx+nc > WX0 ?
+	ADDA	R_NC,X
+	CMPA	WX0
+	LBLE	J_KN
+	LDA	R_CY,X
+	STA	TMP
+	LDA	WY0
+	ADDA	WNR
+	CMPA	TMP
+	LBLE	J_KN
+	LDA	R_CY,X
+	ADDA	R_NR,X
+	CMPA	WY0
+	LBLE	J_KN
+* entry: bank(1) base(2) tab(2) bdst(2)
+	STX	RECP
+	LDY	JLP
+	LDB	R_FR,X		; inlined FRAMEADDR: bank -> ,Y ; base -> 1,Y
+	SUBB	#17
+	LDX	#FRBANK
+	LDA	B,X
+	STA	,Y
+	ASLB			; unsigned 0..202: MUST use ABX (not signed B,X)
+	LDX	#FRADDR
+	ABX
+	LDD	,X
+	STD	1,Y
+	LDX	RECP
+	LDB	R_RX,X
+	ASLB
+	ASLB
+	ASLB
+	CLRA
+	ADDD	#PASSTAB
+	STD	3,Y
+	LDA	R_CY,X		; line = ((cy-WY0+3)*8+RY)*12
+	SUBA	WY0
+	ADDA	#3
+	ASLA
+	ASLA
+	ASLA
+	ADDA	R_RY,X
+	LDB	#12
+	MUL
+	ADDD	#BUF
+	STD	TMPW
+	LDA	R_CX,X
+	SUBA	WX0
+	ADDA	#3
+	TFR	A,B
+	CLRA
+	ADDD	TMPW
+	STD	5,Y
+	LEAY	7,Y
+	STY	JLP
+	INC	JN
+J_KN	INC	JKI
+	LDA	JKI
+	CMPA	#NSPR
+	LBLO	J_K
+* ---- copy-out window: S0 = WY0*8+YOFF = screen line of window line 0 (signed)
+	LDB	WY0
+	CLRA			; sign extension (explicit: the SEX of the Python CPU model is broken)
+	TSTB
+	BPL	J_SXP
+	COMA
+J_SXP
+	ASLB
+	ROLA
+	ASLB
+	ROLA
+	ASLB
+	ROLA
+	ADDD	#YOFF
+	ADDB	TLO		; first line of the trimmed window
+	ADCA	#0
+	BPL	J_S0P
+	COMA
+	COMB
+	ADDD	#1		; -S0 = window lines hidden above the screen
+	STB	LST
+	CLR	DLN
+	BRA	J_S0
+J_S0P	STB	DLN
+	CLR	LST
+J_S0	LDA	THI
+	SUBA	TLO
+	SUBA	LST
+	STA	NLN		; lines to copy
+	ADDA	DLN
+	BCS	J_CL		; > 255
+	CMPA	#SCRH
+	BLS	J_CLOK
+J_CL	LDA	#SCRH
+	SUBA	DLN
+	STA	NLN		; clipped at the bottom
+J_CLOK	LDA	NLN
+	BLE	J_X		; nothing visible
+	LDA	LST		; source = BUF + (24+TLO+LST)*12 + 3 + LCLIP
+	ADDA	#24
+	ADDA	TLO
+	LDB	#12
+	MUL
+	ADDD	#BUF+3
+	STD	CSRC
+	LDB	LCLIP
+	CLRA
+	ADDD	CSRC
+	STD	CSRC
+	LDA	DLN		; destination = VRAM + DLN*40 + XST
+	LDB	#VROW
+	MUL
+	ADDD	#VRAM
+	STD	CDST
+	LDB	XST
+	CLRA
+	ADDD	CDST
+	STD	CDST
+	JSR	FASTJOB
+	TSTA
+	BEQ	J_GEN
+	RTS
+J_GEN	INC	JOBN
+	CLR	HALF
+	JSR	JOBHALF
+	JSR	SELBANK_A
+	JSR	COPYOUT
+	LDA	#1
+	STA	HALF
+	JSR	JOBHALF
+	JSR	SELBANK_B
+	JMP	COPYOUT
+J_X	RTS
+
+* background of the window + all the sprites of the list, for the current half
+JOBHALF	JSR	DP_BUILD
+	LDA	JN
+	BEQ	JH_X
+	STA	JKC
+	LDX	#JLIST
+	STX	JLP
+JH_L	LDX	JLP
+	LDA	,X
+	STA	SB_BANK
+	LDD	1,X
+	STD	SPRBASE
+	LDD	3,X
+	TST	HALF
+	BEQ	JH_A
+	ADDD	#4
+JH_A	STD	TABPTR
+	LDD	5,X
+	STD	BDST
+	LEAX	7,X
+	STX	JLP
+	JSR	BLITSPR
+	DEC	JKC
+	BNE	JH_L
+JH_X	RTS
+
+JORDER8	FCB	9*8,8*8,7*8,5*8,4*8,3*8,2*8,1*8,0*8,6*8
+FRBANK
+	FCB	BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0
+	FCB	BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0
+	FCB	BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,BANK_P0,0
+	FCB	0,0,0,BANK_P0,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,0
+	FCB	0,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1
+	FCB	BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1
+	FCB	BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P1,BANK_P2,BANK_P2,BANK_P2,0
+	FCB	0,0,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,0,0,0
+	FCB	0,0,0,0,0,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2
+	FCB	BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2,BANK_P2
+	FCB	BANK_P2,BANK_P2
+FRADDR
+	FDB	WINDOW+0,WINDOW+546,WINDOW+1092,WINDOW+1638,WINDOW+2184,WINDOW+2730,WINDOW+3276,WINDOW+3822
+	FDB	WINDOW+4368,WINDOW+4914,WINDOW+5460,WINDOW+6006,WINDOW+6552,WINDOW+7098,WINDOW+7644,WINDOW+8190
+	FDB	WINDOW+8736,WINDOW+9282,WINDOW+9828,WINDOW+10374,WINDOW+10920,WINDOW+11466,WINDOW+12012,WINDOW+12558
+	FDB	WINDOW+13104,WINDOW+13650,WINDOW+14196,WINDOW+14742,WINDOW+15288,WINDOW,WINDOW,WINDOW
+	FDB	WINDOW,WINDOW+15834,WINDOW+0,WINDOW+546,WINDOW+1092,WINDOW+1638,WINDOW+2184,WINDOW
+	FDB	WINDOW,WINDOW+2730,WINDOW+3276,WINDOW+3822,WINDOW+4368,WINDOW+4914,WINDOW+5460,WINDOW+6006
+	FDB	WINDOW+6552,WINDOW+7098,WINDOW+7644,WINDOW+8190,WINDOW+8736,WINDOW+9282,WINDOW+9828,WINDOW+10374
+	FDB	WINDOW+10920,WINDOW+11466,WINDOW+12012,WINDOW+12558,WINDOW+13104,WINDOW+13650,WINDOW+14196,WINDOW+14742
+	FDB	WINDOW+15288,WINDOW+15834,WINDOW+0,WINDOW+546,WINDOW+1092,WINDOW,WINDOW,WINDOW
+	FDB	WINDOW+1638,WINDOW+2184,WINDOW+2730,WINDOW+3276,WINDOW+3822,WINDOW,WINDOW,WINDOW
+	FDB	WINDOW,WINDOW,WINDOW,WINDOW,WINDOW,WINDOW+4368,WINDOW+4914,WINDOW+5460
+	FDB	WINDOW+6006,WINDOW+6552,WINDOW+7098,WINDOW+7644,WINDOW+8190,WINDOW+8736,WINDOW+9282,WINDOW+9828
+	FDB	WINDOW+10374,WINDOW+10920,WINDOW+11466,WINDOW+12012,WINDOW+12558,WINDOW+13104
+
+* background of the window, current half, into BUF (stride 12, window at cell (3,3))
+DP_BUILD	LDA	HALF
+	ASLA
+	ASLA
+	ASLA
+	ADDA	#CHARS4P/256	; CHB = high byte of CHARS4P + half*2048
+	STA	CHB
+	LDA	TLO		; cell rows r0..r1 that hold the trimmed lines
+	LSRA
+	LSRA
+	LSRA
+	STA	TMP		; r0
+	LDB	#96
+	MUL
+	ADDD	#BUF+291
+	TFR	D,X
+	LDA	WY0
+	ADDA	TMP
+	STA	CY
+	LDA	THI
+	DECA
+	LSRA
+	LSRA
+	LSRA
+	SUBA	TMP
+	INCA
+	STA	ROWS
+BP_ROW	LDA	CY
+	LBMI	BP_BLANK
+	CMPA	#25
+	LBHS	BP_BLANK
+	TFR	A,B
+	ASLB
+	LDY	#ROWSMAP
+	LDD	B,Y
+	ADDB	XST
+	ADCA	#0
+	TFR	D,Y
+	LDA	LCLIP
+	BEQ	BP_REAL
+	STA	COLS
+	CLRA
+BP_NEG	STA	,X		; cells left of the screen: blank
+	STA	12,X
+	STA	24,X
+	STA	36,X
+	STA	48,X
+	STA	60,X
+	STA	72,X
+	STA	84,X
+	LEAX	1,X
+	DEC	COLS
+	BNE	BP_NEG
+BP_REAL	LDA	UNC
+	STA	COLS
+BP_COL	LDB	,Y+
+	BEQ	BP_Z
+	LDA	CHB
+	EORB	#$80
+	TFR	D,U
+	LDA	,U
+	STA	,X
+	LDA	256,U
+	STA	12,X
+	LDA	512,U
+	STA	24,X
+	LDA	768,U
+	STA	36,X
+	LDA	1024,U
+	STA	48,X
+	LDA	1280,U
+	STA	60,X
+	LDA	1536,U
+	STA	72,X
+	LDA	1792,U
+	STA	84,X
+	LEAX	1,X
+	DEC	COLS
+	BNE	BP_COL
+BP_ROWEND
+	LDB	#96		; next cell row
+	SUBB	WNC
+	ABX
+BP_NXT	INC	CY
+	DEC	ROWS
+	LBNE	BP_ROW
+	RTS
+BP_Z	CLRA
+	STA	,X
+	STA	12,X
+	STA	24,X
+	STA	36,X
+	STA	48,X
+	STA	60,X
+	STA	72,X
+	STA	84,X
+	LEAX	1,X
+	DEC	COLS
+	BNE	BP_COL
+	BRA	BP_ROWEND
+BP_BLANK	LDB	#8		; row outside the map: blank
+	STB	TMP
+BB_L	LDA	WNC
+	STA	COLS
+	TFR	X,Y
+	CLRA
+BB_C	STA	,Y+
+	DEC	COLS
+	BNE	BB_C
+	LEAX	12,X
+	DEC	TMP
+	BNE	BB_L
+	BRA	BP_NXT
+
+* copy UNC columns x NLN lines of BUF (stride 12) to video RAM (stride 40), bank already selected
+COPYOUT	LDU	CSRC
+	LDX	CDST
+	LDA	NLN
+	LBLE	CO_X
+	STA	ROWS
+	LDB	UNC
+	ASLB
+	LDY	#COTAB
+	JMP	[B,Y]
+COTAB	FDB	CO_X,CO_1,CO_2,CO_3,CO_4,CO_5,CO_6
+CO_1	LDA	,U
+	STA	,X
+	LEAU	12,U
+	LEAX	VROW,X
+	DEC	ROWS
+	BNE	CO_1
+	RTS
+CO_2	LDD	,U
+	STD	,X
+	LEAU	12,U
+	LEAX	VROW,X
+	DEC	ROWS
+	BNE	CO_2
+	RTS
+CO_3	LDD	,U++
+	STD	,X++
+	LDA	,U+
+	STA	,X
+	LEAX	38,X
+	LEAU	9,U
+	DEC	ROWS
+	BNE	CO_3
+	RTS
+CO_4	LDD	,U++
+	STD	,X++
+	LDD	,U++
+	STD	,X
+	LEAX	38,X
+	LEAU	8,U
+	DEC	ROWS
+	BNE	CO_4
+	RTS
+CO_5	LDD	,U++
+	STD	,X++
+	LDD	,U++
+	STD	,X++
+	LDA	,U+
+	STA	,X
+	LEAX	36,X
+	LEAU	7,U
+	DEC	ROWS
+	BNE	CO_5
+	RTS
+CO_6	LDD	,U++
+	STD	,X++
+	LDD	,U++
+	STD	,X++
+	LDD	,U++
+	STD	,X
+	LEAX	36,X
+	LEAU	6,U
+	DEC	ROWS
+	BNE	CO_6
+CO_X	RTS
+
+* ---- FASTJOB: single-sprite job without BUF.  Background bytes come from the character planes
+* (CHARS4P), the sprite rows from SPB (copied out of the data bank), each video byte is written ONCE with its
+* final value.  A=1: job done; A=0: not applicable, the generic path follows.
+FASTJOB	TST	LST
+	LBNE	FJ_NO
+	TST	LCLIP
+	LBNE	FJ_NO
+	LDA	THI
+	SUBA	TLO
+	CMPA	NLN
+	LBNE	FJ_NO
+	LDA	JN
+	LBEQ	FJ_NS
+	CMPA	#1
+	LBNE	FJ_NO
+	LDX	RECP
+	LDA	R_CX,X
+	SUBA	WX0
+	STA	FJ_CXR
+	LDB	R_RX,X
+	ASLB
+	ASLB
+	ASLB
+	CLRA
+	ADDD	#PASSTAB
+	TFR	D,Y
+	LDA	3,Y
+	ADDA	FJ_CXR
+	LBMI	FJ_NO
+	STA	FJPAR+1
+	LDA	2,Y
+	STA	FJPAR
+	LDA	WNC
+	SUBA	FJPAR+1
+	SUBA	FJPAR
+	LBMI	FJ_NO
+	STA	FJPAR+2
+	LDA	7,Y
+	ADDA	FJ_CXR
+	LBMI	FJ_NO
+	STA	FJPAR+4
+	LDA	6,Y
+	STA	FJPAR+3
+	LDA	WNC
+	SUBA	FJPAR+4
+	SUBA	FJPAR+3
+	LBMI	FJ_NO
+	STA	FJPAR+5
+	LDX	#JLIST
+	LDA	,X
+	STA	SB_BANK
+	LDD	1,X
+	STD	FJ_BASE
+	LDD	,Y		; mask base of half A in the bank window: base + pass offset + 21*bpn
+	ADDD	FJ_BASE
+	STD	FJ_MBA
+	LDA	#21
+	LDB	FJPAR
+	MUL
+	ADDD	FJ_MBA
+	STD	FJ_MBA
+	LDD	4,Y
+	ADDD	FJ_BASE
+	STD	FJ_MBB
+	LDA	#21
+	LDB	FJPAR+3
+	MUL
+	ADDD	FJ_MBB
+	STD	FJ_MBB
+	LDX	RECP
+	LDA	R_CY,X
+	SUBA	WY0
+	ASLA
+	ASLA
+	ASLA
+	ADDA	R_RY,X
+	TFR	A,B
+	ADDB	#21
+	CMPB	TLO
+	BLE	FJ_NS
+	CMPA	THI
+	BGE	FJ_NS
+	STB	FJ_BOT
+	CMPA	TLO
+	BGE	FJ_TOPOK
+	NEGA
+	ADDA	TLO
+	STA	TMP
+	LDB	FJPAR
+	MUL
+	ADDD	FJ_MBA
+	STD	FJ_MBA
+	LDA	TMP
+	LDB	FJPAR+3
+	MUL
+	ADDD	FJ_MBB
+	STD	FJ_MBB
+	LDA	TLO
+FJ_TOPOK STA	FJ_TOP
+	LDX	#FJPAR		; sprite-line routines
+	BSR	FJSEL
+	STD	FJ_SRA
+	LDX	#FJPAR+3
+	BSR	FJSEL
+	STD	FJ_SRB
+	LDA	#1
+	BRA	FJ_GO
+FJ_NS	LDA	#255
+	STA	FJ_TOP
+	CLR	FJ_BOT
+	CLRA
+FJ_GO	STA	FJ_FSP
+	LDA	WNC		; background-line routine
+	ASLA
+	LDX	#BGTAB
+	LDD	A,X
+	STD	FJ_BGRT
+	LDA	SYS_A
+	ORA	#1
+	STA	FJ_SYA
+	LDA	SYS_A
+	ANDA	#$FE
+	STA	FJ_SYB
+	JSR	FJ_JOB
+	LDA	FJ_SYB
+	STA	SYS_A		; both halves done: bank B is selected, like the generic path
+	LDA	#1
+	RTS
+FJ_NO	CLRA
+	RTS
+* routine address for the (bpn,n1,n3) triple at X: index ((bpn-3)*4+n1)*4+n3
+FJSEL	LDA	,X
+	SUBA	#3
+	ASLA
+	ASLA
+	ADDA	1,X
+	ASLA
+	ASLA
+	ADDA	2,X
+	ASLA
+	LDX	#SPRTAB
+	LDD	A,X
+	RTS
+
+
+*---------------------------------------------------------------- burgers (M2)
+* Port of BURGER (burger.asm, burger_draw.asm, burger_fall.asm, burger_tread.asm), PETER.CheckTread
+* and the SCORE digits.  Level 1 only (layers from data/burger1.bin), no enemies/bonus.
+* SMAP is the C64 "screen RAM" (burger chars included), LMAP the "backup" (collisions, restore).
+* Cell changes go through PUTSCR which queues the changed cells (DIRTY); FLUSHDIRTY redraws the
+* ones outside the sprite window right after DRAWPETER (the window is composed there).
+* NB: byte tables are indexed with D (CLRA; LDB idx; LDA D,X): A,X / B,X offsets are SIGNED.
+MAXL		EQU	32		; layers of the biggest level (4)
+DIRTYMAX	EQU	192
+STATE_STILL	EQU	0
+STATE_FALLING	EQU	1
+STATE_LANDING	EQU	2
+STATE_LANDING_2	EQU	3
+STATE_BOUNCE_1	EQU	4
+STATE_BOUNCE_2	EQU	5
+STATE_COMPLETE	EQU	6
+FALL_FRAMES	EQU	1
+LAND_FRAME_2_TIME	EQU	5
+LAND_FRAME_1_TIME	EQU	2
+BOUNCE_FRAME_2_TIME	EQU	11
+BOUNCE_FRAME_1_TIME	EQU	1
+
+CHARSTARTS	FCB	0,41,82,123,164,205	; base of the type in TYPECHAR (tools/make_levels.py)
+DEPTHSTARTS	FCB	0,5,17,29
+ADDAMOUNT	FCB	0,1,1,2,7,8,8,9
+LADDERLOOK	FCB	0,3,4,2,7,10,11,7
+CHUNKOFF	FCB	0,1,2,3,40,41,42,43
+
+* level start: SMAP = LMAP, layers, score ---------------------------------------
+BU_SETUP	LDX	#LMAP
+		LDY	#SMAP
+BS_C		LDD	,X++
+		STD	,Y++
+		CMPX	#LMAP+1080
+		BNE	BS_C
+		LDX	#LAYDATA+1
+		CLRB
+BS_L		LDA	,X+
+		LDY	#LTYPE
+		STA	B,Y
+		LDA	,X+
+		LDY	#LCX
+		STA	B,Y
+		LDA	,X+
+		LDY	#LCY
+		STA	B,Y
+		CLRA
+		LDY	#LSTATE
+		STA	B,Y
+		LDY	#LTIMER
+		STA	B,Y
+		LDY	#ABOUNCE
+		STA	B,Y
+		LDY	#ACOMPL
+		STA	B,Y
+		LDY	#LSMASH
+		STA	B,Y
+		LDY	#WSMASH
+		STA	B,Y
+		LDY	#LPM
+		STA	B,Y
+		LDY	#LDROP
+		STA	B,Y
+		LDY	#LDROPID
+		STA	B,Y
+		LDA	#255
+		LDY	#BUMP
+		STA	B,Y
+		INCB
+		CMPB	LAYDATA
+		BLO	BS_L
+BS_NO		CMPB	#MAXL
+		BHS	BS_NOX
+		LDA	#255
+		LDY	#LSTATE
+		STA	B,Y
+		INCB
+		BRA	BS_NO
+BS_NOX
+		LDX	#CDEPTH
+		LDD	#0
+BS_Z		STD	,X++
+		CMPX	#CTROD+4*MAXL
+		BNE	BS_Z
+		LDX	#DIRTY
+		STX	DIRTYP
+		CLR	DIRTYN
+		LDA	LAYDATA
+		STA	TOTALL
+		CLR	WIN
+		CLR	LASTX
+		CLR	LID
+BS_D		JSR	DRAWBURGER
+		INC	LID
+		LDA	LID
+		CMPA	LAYDATA
+		BLO	BS_D
+		JSR	DRAWSCORE
+		JSR	DRAWBEST
+		CLR	DIRTYN			; DRAWMAP follows and draws everything
+		LDX	#DIRTY
+		STX	DIRTYP
+		RTS
+
+* BURGER.FrameUpdate ---------------------------------------------------------
+BU_FRAME	LDA	WIN
+		BNE	BF_RET
+		CLR	LID
+BF_LOOP		LDB	LID
+		LDX	#LSTATE
+		LDA	B,X
+		BMI	BF_RET
+		LDX	#LPM
+		CLR	B,X
+		LDX	#LTIMER
+		LDA	B,X
+		BEQ	BF_READY
+		DECA
+		STA	B,X
+		BRA	BF_NEXT
+BF_READY	LDX	#LSTATE
+		LDA	B,X
+		BEQ	BF_NEXT
+		CMPA	#STATE_BOUNCE_2
+		BHI	BF_NEXT
+		DECA
+		ASLA
+		LDX	#BFTAB
+		JSR	[A,X]
+BF_NEXT		INC	LID
+		LDA	LID
+		CMPA	#MAXL
+		BLO	BF_LOOP
+BF_RET		RTS
+BFTAB		FDB	HANDLEFALL	; 1
+		FDB	BOUNCEFLOOR	; 2
+		FDB	STOPBOUNCING	; 3
+		FDB	BOUNCEBURGER	; 4
+		FDB	RESTARTFALL	; 5
+
+* helpers on the current layer (LID) -------------------------------------------
+* X = &CDEPTH[4*LID]
+CHUNKPTR	LDB	LID
+		ASLB
+		ASLB
+		LDX	#CDEPTH
+		LEAX	B,X
+		RTS
+* depth patterns: SETP1 = 2,3,3,2   SETP2 = 1,0,0,1   ZEROCH = 0,0,0,0
+SETP1		JSR	CHUNKPTR
+		LDA	#2
+		STA	,X
+		STA	3,X
+		LDA	#3
+		STA	1,X
+		STA	2,X
+		RTS
+SETP2		JSR	CHUNKPTR
+		LDA	#1
+		STA	,X
+		STA	3,X
+		CLR	1,X
+		CLR	2,X
+		RTS
+ZEROCH		JSR	CHUNKPTR
+		CLR	,X
+		CLR	1,X
+		CLR	2,X
+		CLR	3,X
+		RTS
+
+* GetLayerData: BCX/BCY/CHSTART/CELLOFF of layer LID
+GETLAYER	LDB	LID
+		LDX	#LCX
+		LDA	B,X
+		STA	BCX
+		LDX	#LCY
+		LDA	B,X
+		STA	BCY
+		LDX	#LTYPE
+		LDA	B,X
+		TFR	A,B
+		LDX	#CHARSTARTS
+		LDA	B,X
+		STA	CHSTART
+		LDB	BCY
+		ASLB
+		LDX	#ROW40
+		LDD	B,X
+		ADDB	BCX
+		ADCA	#0
+		STD	CELLOFF
+		RTS
+
+* A = char, X = &SMAP[cell], PUTX/PUTY = cell coordinates: store + queue if changed
+PUTSCR		CMPA	,X
+		BEQ	PS_X
+		STA	,X
+		LDA	DIRTYN
+		CMPA	#DIRTYMAX
+		BHS	PS_X
+		LDX	DIRTYP
+		LDA	PUTX
+		STA	,X+
+		LDA	PUTY
+		STA	,X+
+		STX	DIRTYP
+		INC	DIRTYN
+PS_X		RTS
+
+* DrawBurger / DrawChunk -----------------------------------------------------------
+DRAWBURGER	JSR	GETLAYER
+DRAWBURGER_NG	CLR	YCH
+DBL		LDA	YCH
+		ANDA	#3
+		STA	TMPC
+		LDB	LID
+		ASLB
+		ASLB
+		ADDB	TMPC
+		LDX	#CDEPTH
+		LDA	B,X
+		STA	DEPTHV
+		BNE	DC_GO
+		LDA	YCH
+		CMPA	#4
+		LBHS	DC_NEXT		; depth 0: only the top row is drawn
+DC_GO		LDB	DEPTHV
+		LDX	#DEPTHSTARTS
+		LDA	B,X
+		ADDA	CHSTART
+		STA	CHARID
+		LDB	YCH
+		LDX	#CHUNKOFF
+		LDB	B,X
+		CLRA
+		ADDD	CELLOFF
+		STD	COFF
+		LDX	#LMAP
+		LDA	D,X		; backup char under this cell
+		TFR	A,B
+		CLRA
+		LDX	#CHARFLAGS
+		LDA	D,X
+		STA	BFLAG
+		ANDA	#$60
+		BEQ	DC_NOTLAD
+		ANDA	#$20
+		BNE	DC_DEFLAD
+		LDA	DEPTHV
+		BEQ	DC_NOTLAD
+		LDA	YCH
+		CMPA	#4
+		BHS	DC_NOTLAD
+		LDB	YCH
+		LDX	#LADDERLOOK
+		LDA	B,X
+		ADDA	#2
+		ADDA	CHARID
+		BRA	DC_PUT
+DC_DEFLAD	LDB	YCH
+		LDX	#LADDERLOOK
+		LDA	B,X
+		ADDA	CHARID
+		BRA	DC_PUT
+DC_NOTLAD	LDB	YCH
+		LDX	#ADDAMOUNT
+		LDA	B,X
+		ADDA	CHARID
+DC_PUT		TFR	A,B
+		CLRA
+		LDX	#TYPECHAR
+		LDA	D,X
+		STA	CHARV
+		TFR	A,B
+		CLRA
+		LDX	#CHARFLAGS
+		LDA	D,X
+		ANDA	#15
+		CMPA	#14		; blue burger char ...
+		BNE	DC_STORE
+		LDA	BFLAG
+		ANDA	#15
+		CMPA	#14		; ... over a blue cell stays blue, else it is drawn black
+		BEQ	DC_STORE
+		LDB	CHARV
+		CLRA
+		LDX	#BLK
+		LDA	D,X
+		BEQ	DC_STORE
+		STA	CHARV
+DC_STORE	LDD	COFF
+		LDX	#SMAP
+		LEAX	D,X
+		LDA	CHARV
+		CMPA	,X
+		BEQ	DC_NEXT
+		STA	,X
+		LDA	DIRTYN
+		CMPA	#DIRTYMAX
+		BHS	DC_NEXT
+		LDA	YCH
+		ANDA	#3
+		ADDA	BCX
+		LDB	YCH
+		LSRB
+		LSRB
+		ADDB	BCY
+		LDX	DIRTYP
+		STD	,X++
+		STX	DIRTYP
+		INC	DIRTYN
+DC_NEXT		INC	YCH
+		LDA	YCH
+		CMPA	#8
+		LBLO	DBL
+		RTS
+
+* RestoreMap: cells YCH = 0..7 (RESTOREMAP), 0..3 (RESTORE_TOP), 4..7 (RESTORE_BOT), or 5..6 (RESTORE_56)
+RESTOREMAP	CLRA
+		LDB	#8
+		BRA	RM_RUN
+RESTORE_TOP	CLRA
+		LDB	#4
+		BRA	RM_RUN
+RESTORE_BOT	LDA	#4
+		LDB	#8
+		BRA	RM_RUN
+RESTORE_56	LDA	#5
+		LDB	#7
+RM_RUN		STA	YCH
+		STB	TMPC
+RM_L		LDB	YCH
+		LDX	#CHUNKOFF
+		LDB	B,X
+		CLRA
+		ADDD	CELLOFF
+		LDX	#SMAP
+		LEAX	D,X
+		LDY	#LMAP
+		LDA	D,Y
+		CMPA	,X
+		BEQ	RM_N
+		STA	,X
+		LDA	DIRTYN
+		CMPA	#DIRTYMAX
+		BHS	RM_N
+		LDA	YCH
+		ANDA	#3
+		ADDA	BCX
+		LDB	YCH
+		LSRB
+		LSRB
+		ADDB	BCY
+		LDX	DIRTYP
+		STD	,X++
+		STX	DIRTYP
+		INC	DIRTYN
+RM_N		INC	YCH
+		LDA	YCH
+		CMPA	TMPC
+		BLO	RM_L
+		RTS
+
+* MakeBurgerFall: B = layer
+MAKEFALL	LDX	#LSTATE
+		LDA	B,X
+		BNE	MF_X
+		LDA	#STATE_FALLING
+		STA	B,X
+		LDX	#LTIMER
+		LDA	#FALL_FRAMES
+		STA	B,X
+		LDX	#ABOUNCE
+		CLR	B,X
+MF_X		RTS
+
+* FindBurgerKnocked: A = state of the burger set falling (B = its index), or 255 (N set)
+FINDKNOCKED	LDB	LID
+		LDX	#LCY
+		LDA	B,X
+		INCA
+		STA	FKY
+		LDX	#LCX
+		LDA	B,X
+		STA	FKX
+		CLRB
+FK_L		LDX	#LSTATE
+		LDA	B,X
+		BMI	FK_NONE
+		CMPA	#STATE_FALLING
+		BEQ	FK_NEXT
+		CMPA	#STATE_BOUNCE_1
+		BEQ	FK_NEXT
+		CMPA	#STATE_BOUNCE_2
+		BEQ	FK_NEXT
+		LDX	#LCX
+		LDA	B,X
+		CMPA	FKX
+		BNE	FK_NEXT
+		LDX	#LCY
+		LDA	B,X
+		CMPA	FKY
+		BNE	FK_NEXT
+		PSHS	B
+		JSR	MAKEFALL
+		PULS	B
+		LDX	#LSTATE
+		LDA	B,X
+		RTS
+FK_NEXT		INCB
+		CMPB	#MAXL
+		BLO	FK_L
+FK_NONE		LDA	#255
+		RTS
+
+* HandleFall ---------------------------------------------------------------------------
+HANDLEFALL	LDB	LID
+		LDX	#LCY
+		LDA	B,X
+		CMPA	#24
+		BNE	HF_NB
+		JMP	SETCOMPLETE
+HF_NB		LDX	#LTIMER
+		CLR	B,X
+		LDX	#LPM
+		LDA	#2
+		STA	B,X
+		JSR	GETLAYER
+		JSR	CHUNKPTR
+		LDA	,X
+		STA	TRODAMT
+		INCA
+		CMPA	#4
+		BLO	HF_DEPTHOK
+* NextChar: one cell down
+		JSR	ZEROCH
+		LDB	LID
+		ASLB
+		ASLB
+		LDX	#CTROD
+		LEAX	B,X
+		CLR	,X
+		CLR	1,X
+		CLR	2,X
+		CLR	3,X
+		JSR	RESTORE_TOP
+		LDB	LID
+		LDX	#LCY
+		INC	B,X
+		LDD	CELLOFF		; old cell + 40 = first char of the new top row
+		ADDD	#40
+		LDX	#LMAP
+		LDA	D,X
+		STA	LCHAR
+		TFR	A,B
+		CLRA
+		LDX	#CHARFLAGS
+		LDA	D,X
+		ANDA	#$10
+		BEQ	HF_NOTL
+		JMP	LANDED
+HF_NOTL		JMP	DRAWBURGER
+HF_DEPTHOK	PSHS	A
+		JSR	CHUNKPTR
+		PULS	A
+		STA	,X
+		STA	1,X
+		STA	2,X
+		STA	3,X
+		LDA	TRODAMT
+		BNE	HF_DRAW
+		JSR	FINDKNOCKED
+		BMI	HF_DRAW
+		STA	KSTATE
+		STB	KIDX
+		LDB	LID
+		LDX	#BUMP
+		LDA	KIDX
+		STA	B,X
+		LDA	KSTATE
+		CMPA	#STATE_COMPLETE
+		BNE	HF_KNOCK
+		LDB	LID
+		LDX	#ACOMPL
+		LDA	B,X
+		BEQ	HF_INC
+		JMP	SETCOMPLETE
+HF_INC		INC	B,X
+HF_KNOCK	JSR	BOUNCEOFF
+HF_DRAW		JMP	DRAWBURGER
+
+BOUNCEOFF	LDB	LID
+		LDX	#LSMASH
+		LDA	B,X
+		BEQ	BO_NQ
+		DECA
+		STA	B,X
+		LDX	#WSMASH
+		LDA	#1
+		STA	B,X
+BO_NQ		LDB	LID
+		LDX	#LCY
+		DEC	B,X
+		LDX	#LPM
+		LDA	#251
+		STA	B,X
+		LDX	#ABOUNCE
+		CLR	B,X
+		JSR	SETP1
+		LDB	LID
+		LDX	#LTIMER
+		LDA	B,X
+		ADDA	#BOUNCE_FRAME_1_TIME
+		STA	B,X
+		LDX	#LSTATE
+		LDA	#STATE_BOUNCE_1
+		STA	B,X
+		RTS
+
+BOUNCEBURGER	LDA	#SFX_BOUNCE
+		JSR	SNDPLAY
+		LDB	LID
+		LDX	#LSTATE
+		LDA	#STATE_BOUNCE_2
+		STA	B,X
+		LDX	#LTIMER
+		LDA	#BOUNCE_FRAME_2_TIME
+		STA	B,X
+		LDX	#LSMASH
+		LDA	B,X
+		BEQ	BB_NS
+		LDX	#LTIMER
+		LDA	B,X
+		ADDA	#10
+		STA	B,X
+BB_NS		JSR	SETP2
+		JSR	GETLAYER
+		JSR	RESTORE_56
+		JMP	DRAWBURGER_NG
+
+RESTARTFALL	LDB	LID
+		LDX	#BUMP
+		LDA	B,X
+		BMI	RF_NB
+		TFR	A,B
+		LDX	#LSTATE
+		LDA	B,X
+		BEQ	RF_NB
+		CMPA	#STATE_FALLING
+		BEQ	RF_NB
+		CMPA	#STATE_COMPLETE
+		BEQ	RF_NB
+		RTS			; the burger that bumped us is still moving: wait
+RF_NB		LDB	LID
+		LDX	#LPM
+		LDA	#1
+		STA	B,X
+		LDX	#BUMP
+		LDA	#255
+		STA	B,X
+		LDX	#LSTATE
+		LDA	#STATE_FALLING
+		STA	B,X
+		LDX	#LTIMER
+		CLR	B,X
+		JSR	ZEROCH
+		JSR	GETLAYER
+		JSR	RESTORE_BOT
+		JMP	DRAWBURGER_NG
+
+* LandedOnFloor (LCHAR = the floor char found under the new top row)
+LANDED		LDA	#SFX_BOUNCE
+		JSR	SNDPLAY
+		LDB	LID
+		LDX	#ACOMPL
+		LDA	B,X
+		BEQ	LF_NAC
+		JMP	SETCOMPLETE
+LF_NAC		LDB	LCHAR
+		CLRA
+		LDX	#CHARFLAGS
+		LDA	D,X
+		ANDA	#$80
+		BEQ	LF_NC
+		LDB	LID
+		LDX	#ACOMPL
+		LDA	#1
+		STA	B,X
+		LDX	#LSMASH
+		CLR	B,X
+		JSR	BOUNCEOFF
+		JMP	DRAWBURGER
+LF_NC		LDB	LID
+		LDX	#LSMASH
+		LDA	B,X
+		BEQ	LF_NQ
+		DECA
+		STA	B,X
+		LDX	#WSMASH
+		LDA	#1
+		STA	B,X
+LF_NQ		LDB	LID
+		LDX	#LSTATE
+		LDA	#STATE_LANDING
+		STA	B,X
+		LDX	#LTIMER
+		LDA	#LAND_FRAME_1_TIME
+		STA	B,X
+		LDX	#LPM
+		LDA	#255
+		STA	B,X
+		JSR	SETP1
+		JMP	DRAWBURGER
+
+BOUNCEFLOOR	LDB	LID
+		LDX	#LSTATE
+		LDA	#STATE_LANDING_2
+		STA	B,X
+		LDX	#LTIMER
+		LDA	#LAND_FRAME_2_TIME
+		STA	B,X
+		LDX	#LPM
+		LDA	#1
+		STA	B,X
+		JSR	SETP2
+		JSR	GETLAYER
+		JSR	RESTORE_56
+		JMP	DRAWBURGER_NG
+
+STOPBOUNCING	JSR	ADDSCORE
+		LDB	LID
+		LDX	#WSMASH
+		LDA	B,X
+		BEQ	SB_NS
+		CLR	B,X
+		LDX	#LSTATE
+		LDA	#STATE_FALLING
+		STA	B,X
+		JMP	DRAWBURGER
+SB_NS		LDX	#LSTATE
+		CLR	B,X
+		LDX	#LTIMER
+		CLR	B,X
+		JSR	ZEROCH
+		JSR	GETLAYER
+		JSR	RESTORE_BOT
+		JSR	CHKFALLSC
+		JMP	DRAWBURGER_NG
+
+* SetComplete (always clears the chunks of its own layer, see ref_burger.py)
+SETCOMPLETE	JSR	ADDSCORE
+		LDB	LID
+		LDX	#LSTATE
+		LDA	#STATE_COMPLETE
+		STA	B,X
+		DEC	TOTALL
+		BNE	SC_GO
+		LDA	#1
+		STA	WIN		; level complete
+		JSR	SETWIN
+SC_GO		LDB	LID
+		LDX	#LTIMER
+		CLR	B,X
+		LDX	#LPM
+		LDA	#1
+		STA	B,X
+		JSR	ZEROCH
+		JSR	CHKFALLSC
+		JMP	DRAWBURGER
+
+* PETER.CheckTread --------------------------------------------------------------------------
+CHECKTREAD	LDU	#PETER
+		LDA	W_POSX,U
+		CMPA	LASTX
+		BEQ	CT_FIN
+		LDB	W_CHARY,U
+		DECB
+		BPL	CT_OK
+		CLRB
+CT_OK		ASLB
+		LDX	#ROWSMAP
+		LDD	B,X
+		ADDB	W_CHARX,U
+		ADCA	#0
+		TFR	D,X
+		LDY	#BMARK+128
+		LDB	1,X		; screen char right of Peter's cell: a burger char?
+		LDA	B,Y
+		BITA	#1
+		BEQ	CT_FIN
+		LDA	W_CHARX,U
+		INCA
+		LDB	#21
+		CMPA	#21
+		LBHS	TR_C
+		LDB	#15
+		CMPA	#15
+		LBHS	TR_C
+		LDB	#9
+		CMPA	#9
+		LBHS	TR_C
+		LDB	#3
+TR_C		STB	TX
+		SUBA	TX
+		STA	UNDER		; chunk under his foot (0..)
+		LDA	W_CHARY,U
+		DECA
+		STA	TY
+		JSR	VALIDATETREAD
+CT_FIN		LDU	#PETER
+		LDA	W_POSX,U
+		STA	LASTX
+		RTS
+
+VALIDATETREAD	CLRB
+VT_L		LDX	#LSTATE
+		LDA	B,X
+		BMI	VT_X
+		BNE	VT_N
+		LDX	#LCX
+		LDA	B,X
+		CMPA	TX
+		BNE	VT_N
+		LDX	#LCY
+		LDA	B,X
+		CMPA	TY
+		BNE	VT_N
+		STB	LID
+		JMP	TREADON
+VT_N		INCB
+		CMPB	#MAXL
+		BLO	VT_L
+VT_X		RTS
+
+TREADON		LDB	LID
+		ASLB
+		ASLB
+		STB	T4
+		ADDB	UNDER
+		STB	AMT
+		LDX	#CTROD
+		LDA	B,X
+		BNE	TO_X
+		INC	B,X
+		LDB	T4
+		LDX	#CDEPTH
+		LEAX	B,X
+		LDA	#4
+		STA	TMPC
+TO_L		LDA	,X
+		BEQ	TO_N
+		CMPA	#3
+		BHS	TO_FALL
+		INCA
+		STA	,X
+TO_N		LEAX	1,X
+		DEC	TMPC
+		BNE	TO_L
+		LDB	AMT
+		LDX	#CDEPTH
+		INC	B,X
+		LDA	#SFX_TREAD
+		JSR	SNDPLAY
+		JMP	DRAWBURGER
+TO_FALL		LDB	T4
+		LDX	#CDEPTH
+		LEAX	B,X
+		LDA	#3
+		STA	,X
+		STA	1,X
+		STA	2,X
+		STA	3,X
+		LDB	LID
+		LDX	#LSMASH
+		CLR	B,X
+		JSR	MAKEFALL
+		JSR	CHKENEMIES
+		LDA	#SFX_TREAD
+		JSR	SNDPLAY
+		JMP	DRAWBURGER
+TO_X		RTS
+
+* score (SCORE.AddScoreType BURGER_FALL = 50 points, BCD, 4 bytes little endian) --------------
+ADDSCORE	CLRA
+ADDSCT		LDB	SCORE+2
+		STB	SCOLD
+		TFR	A,B		; A = score type (3 BCD bytes from the tables)
+		LDX	#SCT_L
+		LDA	B,X
+		ADDA	SCORE
+		DAA
+		STA	SCORE
+		LDX	#SCT_M
+		LDA	B,X
+		ADCA	SCORE+1
+		DAA
+		STA	SCORE+1
+		LDX	#SCT_H
+		LDA	B,X
+		ADCA	SCORE+2
+		DAA
+		STA	SCORE+2
+		LDA	SCORE+3
+		ADCA	#0
+		DAA
+		STA	SCORE+3
+		JSR	DRAWSCORE
+		JSR	EXTRACHK
+		LDA	SCORE+3		; CheckHighScore (Value >= Best)
+		CMPA	BEST+3
+		BLO	AS_X
+		BHI	AS_HI
+		LDA	SCORE+2
+		CMPA	BEST+2
+		BLO	AS_X
+		BHI	AS_HI
+		LDA	SCORE+1
+		CMPA	BEST+1
+		BLO	AS_X
+		BHI	AS_HI
+		LDA	SCORE
+		CMPA	BEST
+		BLO	AS_X
+AS_HI		LDD	SCORE
+		STD	BEST
+		LDD	SCORE+2
+		STD	BEST+2
+		JSR	DRAWBEST
+AS_X		RTS
+
+DRAWSCORE	LDX	#SCORE
+		LDA	#5		; screen row 5, digits end at column 36
+		BRA	DRAWNUM
+DRAWBEST	LDX	#BEST
+		LDA	#10
+DRAWNUM		STA	PUTY
+		LDY	#DIGS
+		LDB	#4
+DN_U		LDA	,X
+		ANDA	#15
+		STA	,Y+
+		LDA	,X+
+		LSRA
+		LSRA
+		LSRA
+		LSRA
+		STA	,Y+
+		DECB
+		BNE	DN_U
+		LDB	#8
+DN_N		CMPB	#1
+		BEQ	DN_P
+		LDX	#DIGS
+		LEAX	B,X
+		LDA	-1,X
+		BNE	DN_P
+		DECB
+		BRA	DN_N
+DN_P		STB	NDIG
+		LDB	PUTY
+		LDA	#40
+		MUL
+		ADDD	#SMAP+36
+		TFR	D,Y
+		LDA	#36
+		STA	PUTX
+		CLRB
+DN_L		LDX	#DIGS
+		LDA	B,X
+		ADDA	#26
+		TFR	Y,X
+		JSR	PUTSCR
+		LEAY	-1,Y
+		DEC	PUTX
+		INCB
+		CMPB	NDIG
+		BLO	DN_L
+		RTS
+
+* redraw the queued cells that are not inside the sprite window composed by DRAWPETER.
+* One cell at a time, both banks (the bank select is a plain store of the two shadow values).
+FLUSHDIRTY	LDA	DIRTYN
+		LBEQ	FD_X
+		LDA	SYS_A
+		ORA	#1
+		STA	FDA
+		LDA	SYS_A
+		ANDA	#$FE
+		STA	FDB
+		LDX	#DIRTY
+		STX	DPTR
+		LDA	DIRTYN
+		STA	DCNT
+FP_L		LDX	DPTR
+		LDD	,X++
+		STX	DPTR
+		TSTB
+		LBMI	FP_NEXT		; bit 7 set by MARKFORCE: under a sprite, already handled
+		STD	CX
+FP_DRAW		LDA	CY
+		CMPA	#FULLROWS
+		LBHS	FP_GEN
+		TFR	A,B
+		ASLB
+		LDX	#ROWSMAP
+		LDD	B,X
+		ADDB	CX
+		ADCA	#0
+		TFR	D,Y
+		LDB	CY
+		ASLB
+		LDX	#ROWVRAM
+		LDD	B,X
+		ADDB	CX
+		ADCA	#0
+		TFR	D,X
+		LDB	,Y
+		LBEQ	FP_ZERO
+		LDA	#CHARS4P/256
+		EORB	#$80
+		TFR	D,U
+		LDA	FDA
+		STA	SYSA_REG
+		LDA	,U
+		STA	,X
+		LDA	256,U
+		STA	40,X
+		LDA	512,U
+		STA	80,X
+		LDA	768,U
+		STA	120,X
+		LEAX	160,X
+		LDA	1024,U
+		STA	,X
+		LDA	1280,U
+		STA	40,X
+		LDA	1536,U
+		STA	80,X
+		LDA	1792,U
+		STA	120,X
+		LDA	FDB
+		STA	SYSA_REG
+		LDA	3840,U
+		STA	120,X
+		LDA	3584,U
+		STA	80,X
+		LDA	3328,U
+		STA	40,X
+		LDA	3072,U
+		STA	,X
+		LEAX	-160,X
+		LDA	2816,U
+		STA	120,X
+		LDA	2560,U
+		STA	80,X
+		LDA	2304,U
+		STA	40,X
+		LDA	2048,U
+		STA	,X
+FP_NEXT		DEC	DCNT
+		LBNE	FP_L
+FP_DONE		LDA	FDB
+		STA	SYSA_REG
+		STA	SYS_A
+		CLR	DIRTYN
+		LDX	#DIRTY
+		STX	DIRTYP
+FD_X		RTS
+FP_ZERO		CLRA
+		LDB	FDA
+		STB	SYSA_REG
+		STA	,X
+		STA	40,X
+		STA	80,X
+		STA	120,X
+		LEAX	160,X
+		STA	,X
+		STA	40,X
+		STA	80,X
+		STA	120,X
+		LDB	FDB
+		STB	SYSA_REG
+		STA	120,X
+		STA	80,X
+		STA	40,X
+		STA	,X
+		LEAX	-160,X
+		STA	120,X
+		STA	80,X
+		STA	40,X
+		STA	,X
+		DEC	DCNT
+		LBNE	FP_L
+		BRA	FP_DONE
+FP_GEN		LDA	CX
+		STA	CX0
+		LDA	CY
+		STA	CY0
+		LDA	#1
+		STA	NC
+		STA	NR
+		CLR	HALF
+		JSR	SELBANK_A
+		JSR	CELLPASS
+		LDA	#1
+		STA	HALF
+		JSR	SELBANK_B
+		JSR	CELLPASS
+		LBRA	FP_NEXT
+
+*---------------------------------------------------------------- data
+CHARFLAGS					; data/charflags.bin (256 bytes)
+	FCB	$03,$02,$02,$02,$02,$02,$02,$02,$02,$02,$3B,$3B,$29,$00,$29,$1B
+	FCB	$1E,$00,$00,$3E,$3E,$02,$00,$01,$49,$07,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$11,$00,$00,$49,$F1,$11,$01,$08,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$2D,$05,$05,$05,$01
+TILES					; data/tiles.bin (240 bytes)
+	FCB	$00,$00,$00,$0F,$00,$00,$0F,$10,$00,$00,$10,$10,$00,$00,$10,$0F
+	FCB	$00,$00,$0F,$00,$2B,$2B,$2B,$2B,$2B,$00,$2B,$00,$00,$00,$00,$00
+	FCB	$00,$0C,$00,$0C,$0E,$00,$0E,$00,$18,$27,$00,$00,$0C,$0E,$0C,$0E
+	FCB	$2B,$00,$2B,$1B,$00,$00,$09,$06,$00,$0C,$00,$0A,$0E,$00,$0B,$10
+	FCB	$00,$0C,$10,$0A,$0E,$00,$0B,$00,$0C,$0E,$13,$14,$00,$18,$00,$00
+	FCB	$27,$00,$00,$00,$2B,$03,$2B,$00,$04,$15,$00,$00,$08,$01,$00,$00
+	FCB	$05,$07,$00,$00,$02,$00,$00,$00,$2B,$00,$2B,$FC,$00,$00,$FD,$FE
+	FCB	$2B,$00,$2B,$1A,$00,$00,$1A,$00,$00,$00,$0F,$0F,$00,$28,$0F,$0F
+	FCB	$24,$24,$0F,$0F,$29,$00,$0F,$0F,$2B,$2B,$0F,$2B,$2B,$00,$00,$0F
+	FCB	$00,$18,$10,$0F,$27,$00,$0F,$00,$00,$28,$00,$00,$24,$24,$00,$00
+	FCB	$29,$18,$00,$00,$27,$28,$00,$00,$29,$00,$00,$00,$2B,$2B,$0F,$0F
+	FCB	$2B,$00,$0F,$0F,$18,$27,$10,$10,$27,$00,$0F,$10,$29,$0C,$00,$0A
+	FCB	$0E,$28,$0E,$00,$0E,$28,$0B,$00,$29,$18,$0F,$0F,$27,$00,$0F,$0F
+	FCB	$18,$27,$0F,$0F,$00,$18,$0F,$0F,$27,$28,$0F,$0F,$00,$18,$00,$0F
+	FCB	$00,$00,$10,$00,$00,$00,$00,$10,$2B,$2B,$00,$00,$2B,$00,$00,$00
+MAP0					; data/map0.bin (260 bytes)
+	FCB	$00,$01,$02,$03,$01,$02,$03,$01,$02,$03,$01,$02,$03,$04,$05,$06
+	FCB	$07,$07,$07,$07,$08,$09,$0A,$08,$09,$0B,$08,$09,$0A,$08,$09,$0B
+	FCB	$08,$09,$05,$0C,$0D,$07,$07,$07,$0E,$0F,$02,$10,$11,$0B,$0E,$0F
+	FCB	$02,$10,$0F,$12,$10,$11,$05,$06,$07,$07,$07,$07,$13,$14,$0B,$0E
+	FCB	$0F,$12,$10,$11,$0B,$08,$09,$0A,$08,$09,$05,$06,$07,$07,$07,$07
+	FCB	$00,$01,$12,$10,$11,$0A,$08,$09,$0B,$0E,$0F,$02,$10,$11,$05,$15
+	FCB	$16,$17,$18,$19,$08,$09,$0B,$0E,$0F,$02,$10,$0F,$12,$10,$11,$0B
+	FCB	$07,$07,$05,$06,$07,$07,$07,$07,$08,$09,$0B,$08,$09,$0A,$08,$09
+	FCB	$0A,$0E,$0F,$12,$03,$04,$05,$1A,$1B,$07,$07,$07,$0E,$0F,$12,$10
+	FCB	$0F,$02,$10,$0F,$02,$10,$11,$0B,$08,$09,$05,$1C,$1D,$07,$07,$07
+	FCB	$08,$09,$0A,$08,$09,$0A,$08,$09,$0A,$08,$09,$0B,$08,$09,$05,$06
+	FCB	$07,$07,$07,$07,$0E,$0F,$02,$10,$0F,$02,$10,$0F,$02,$10,$0F,$12
+	FCB	$10,$11,$05,$06,$07,$07,$07,$07,$13,$14,$0A,$13,$14,$0A,$13,$14
+	FCB	$0A,$07,$07,$0A,$07,$07,$05,$06,$07,$07,$07,$07,$07,$07,$07,$07
+	FCB	$07,$07,$07,$07,$07,$07,$07,$07,$07,$07,$05,$06,$07,$07,$07,$07
+	FCB	$1E,$1F,$20,$21,$1F,$20,$21,$1F,$20,$21,$1F,$20,$21,$1E,$22,$23
+	FCB	$1E,$1E,$07,$07
+PALETTE					; data/palette.bin (32 bytes)
+	FCB	$00,$00,$FF,$0F,$36,$03,$A7,$0A,$47,$08,$85,$04,$23,$07,$CB,$07
+	FCB	$57,$02,$34,$00,$69,$05,$44,$04,$66,$06,$C9,$08,$66,$0B,$99,$09
+POOLIDX					; data/poolidx.bin (213 bytes)
+	FCB	$0D,$11,$12,$16,$25,$26,$2C,$2D,$2E,$2F,$30,$31,$32,$33,$34,$35
+	FCB	$36,$37,$38,$39,$3A,$3B,$3C,$3D,$3E,$3F,$40,$41,$42,$43,$44,$45
+	FCB	$46,$47,$48,$49,$4A,$4B,$4C,$4D,$4E,$4F,$50,$51,$52,$53,$54,$55
+	FCB	$56,$57,$58,$59,$5A,$5B,$5C,$5D,$5E,$5F,$60,$61,$62,$63,$64,$65
+	FCB	$66,$67,$68,$69,$6A,$6B,$6C,$6D,$6E,$6F,$70,$71,$72,$73,$74,$75
+	FCB	$76,$77,$78,$79,$7A,$7B,$7C,$7D,$7E,$7F,$80,$81,$82,$83,$84,$85
+	FCB	$86,$87,$88,$89,$8A,$8B,$8C,$8D,$8E,$8F,$90,$91,$92,$93,$94,$95
+	FCB	$96,$97,$98,$99,$9A,$9B,$9C,$9D,$9E,$9F,$A0,$A1,$A2,$A3,$A4,$A5
+	FCB	$A6,$A7,$A8,$A9,$AA,$AB,$AC,$AD,$AE,$AF,$B0,$B1,$B2,$B3,$B4,$B5
+	FCB	$B6,$B7,$B8,$B9,$BA,$BB,$BC,$BD,$BE,$BF,$C0,$C1,$C2,$C3,$C4,$C5
+	FCB	$C6,$C7,$C8,$C9,$CA,$CB,$CC,$CD,$CE,$CF,$D0,$D1,$D2,$D3,$D4,$D5
+	FCB	$D6,$D7,$D8,$D9,$DA,$DB,$DC,$DD,$DE,$DF,$E0,$E1,$E2,$E3,$E4,$E5
+	FCB	$E6,$E7,$E8,$E9,$EA,$EB,$EC,$ED,$EE,$EF,$F0,$F1,$F2,$F3,$F4,$F5
+	FCB	$F6,$F7,$F8,$F9,$FA
+BMARK					; rotated 128 bytes; bit0=burger, bit1=left ladder, bit2=right ladder
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$02,$04,$02,$01,$04,$00
+	FCB	$00,$01,$01,$02,$04,$00,$01,$00,$00,$00,$00,$00,$00,$00,$00,$00
+	FCB	$00,$00,$00,$00,$00,$01,$01,$00,$00,$00,$00,$00,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+	FCB	$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01,$01
+*---------------------------------------------------------------- variables (non-DP & arrays)
+CLR3_S	EQU	*
+TICK		RMB	1		; updated in IRQHOOK (extended addressing)
+SPUR		RMB	1
+OLDIRQ		RMB	2
+ENEMIES		RMB	ENEMIES_N*W_SIZE
+PETER		RMB	W_SIZE
+PEPS		RMB	3*W_SIZE
+SREC		RMB	80
+JLIST		RMB	70
+SCACHE		RMB	40
+SCOLD		RMB	1
+GOI		RMB	1
+LVK		RMB	1
+LVC		RMB	1
+LVR		RMB	1
+LVF		RMB	1
+LVOFF		RMB	2
+FLAIL		RMB	1
+DEADTMR		RMB	1
+LTYPE		RMB	MAXL
+LCX		RMB	MAXL
+LCY		RMB	MAXL
+LSTATE		RMB	MAXL
+LTIMER		RMB	MAXL
+ABOUNCE		RMB	MAXL
+ACOMPL		RMB	MAXL
+LSMASH		RMB	MAXL
+WSMASH		RMB	MAXL
+CURLVL		RMB	1
+MAPLV		RMB	1
+LEVELID		RMB	1
+LVBASE		RMB	1
+FLAILC		RMB	1
+ARMSUP		RMB	1
+WINTMR		RMB	1
+LLBANK		RMB	1
+LLSRC		RMB	2
+LLSRC2		RMB	2
+LLK		RMB	1
+LLCELL		RMB	1
+LLREM		RMB	1
+LLN		RMB	1
+LLIDX		RMB	1
+LLJ		RMB	1
+LLBASE		RMB	2
+HN		RMB	1
+HROW		RMB	1
+HICON		RMB	1
+LAYDATA		RMB	97
+TYPECHAR	RMB	246
+LPM		RMB	MAXL		; PixelsMoved
+LDROP		RMB	MAXL		; EnemiesDropped
+LDROPID		RMB	MAXL
+RSIDX		RMB	1
+RESPAWNING	RMB	1
+RESPAWNID	RMB	1
+BUMP		RMB	MAXL
+CDEPTH		RMB	4*MAXL
+CTROD		RMB	4*MAXL
+DIRTY		RMB	DIRTYMAX*2
+DIGS		RMB	8
+BEST		RMB	4
+KSTATE		RMB	1
+KIDX		RMB	1
+FKX		RMB	1
+FKY		RMB	1
+BLK		RMB	256		; scattered at LOADLEVEL; zeroed by CLRVARS
+LMAP		RMB	1080		; logical 40x25 char map (+1 spare row)
+CLR3_E	EQU	*
+CODE_END
